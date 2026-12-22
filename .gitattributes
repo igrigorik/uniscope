@@ -1,0 +1,4 @@
+# Check text out with LF on every platform. The binary embeds the skill and
+# the default ruleset as checked out, so a CRLF checkout on Windows would
+# ship different bytes there than everywhere else.
+* text=auto eol=lf

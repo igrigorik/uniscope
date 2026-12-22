@@ -1,0 +1,612 @@
+# uniscope — shipped default ruleset.
+#
+# This file is EMBEDDED in the binary at build time, so the tool works with no
+# configuration at all. A user file at $XDG_CONFIG_HOME/uniscope/config.toml
+# (or --config PATH) OVERLAYS this one: you write only your deltas, never a copy
+# of this list. Full guide: skills/uniscope/references/config.md.
+#
+# Unknown keys are REJECTED, not ignored — a typo'd `also_telemtry` that the
+# tool silently dropped would be the tool lying about what it is watching.
+#
+# Six sections, in the order a human meets them:
+#   [[context]]  — what you know that the controller cannot express
+#   [[quiet]]    — what you do not want to hear about
+#   [thresholds] — what counts as bad
+#   [retention]  — default horizons for `uniscope prune` (nothing auto-deletes)
+#   [output]     — values that must never be printed
+#   [classify.*] — what counts as configuration at all (you should rarely touch)
+
+# ---------------------------------------------------------------------------
+# [[context]] — operator knowledge, layered onto discovered subjects.
+#
+# A tool with no model of your intent cannot tell "misconfigured" from
+# "configured differently on purpose". This section IS that model:
+# `predict`/`grade` record intent for CHANGES, context records it for STANDING
+# STATE. Findings about a subject carry your text alongside them.
+#
+# Findings and changes about a matched subject carry your text alongside them,
+# and `accepted = true` means they inform without nagging: severity is still
+# shown, but the finding stops driving the exit code.
+#
+# Shipped empty on purpose — nobody but you knows your house.
+#
+#   [[context]]
+#   match = "02:00:00:00:00:04"          # mac, device name, or a glob
+#   rule  = "governance.tx_power_band_imbalance" # optional rule ID or `*` glob
+#   text  = "2.4 GHz kept higher to reach outdoor garage sensor."
+#   accepted = true                      # findings for this rule+subject stop
+#                                        # driving exit codes (omit `accepted`
+#                                        # when you want a note without muting
+#                                        # worse faults on the same rule)
+
+# ---------------------------------------------------------------------------
+# [[quiet]] — changes you do not want reported.
+#
+# A quiet change is STILL classified as config, STILL covered by the drift
+# hash, and STILL in the raw log. Quiet only suppresses it from the default
+# report; `diff --all` shows everything, and the summary always carries the
+# count of what was suppressed. You can therefore never accidentally make a
+# change *unrecorded* — only unnagged.
+#
+# Rules are ordered and LAST MATCH WINS, so a later narrower rule can
+# un-quiet something a broader one silenced (`quiet = false`). There is no
+# "loud" section because loud is simply the default state.
+#
+# Shipped empty: silence is a local judgment, not a default.
+#
+#   [[quiet]]
+#   match = "stat_device[*].led_override*"
+#   why   = "LED fields churn whenever anyone opens a device panel."
+#   expires = "2027-01-01"               # after this, start reporting again.
+#                                        # Evaluated against the SNAPSHOT's own
+#                                        # timestamp, not the wall clock, so
+#                                        # diffs stay deterministic. An
+#                                        # unparseable date is fatal at load.
+
+# ---------------------------------------------------------------------------
+# [thresholds] — what counts as bad (I26).
+#
+# Thresholds arrive WITH the rule that needs one, never ahead of it, so this
+# section grows only with implemented policy. Each carries its source or an explicit Assumed
+# grade, and every finding gated by one NAMES the value that gated it — because
+# "16.5% is above the 10% threshold in force" is honest and "16.5% is too high"
+# is physics-cosplay.
+#
+# Direction is stated per key. Raising a positive share or minimum gap suppresses
+# findings; raising a negative dBm lower-bound admits more. Every value here is
+# covered by the ruleset fingerprint recorded in each snapshot, so a change is
+# on the record either way.
+
+[thresholds]
+# Sustained AP transmit-retry share, percent, above which `capacity.ap_retry_share`
+# reports. Compared against the MEDIAN of the settled hourly buckets in a
+# snapshot, not against any single hour — one bad hour is weather.
+#
+# Assumed. The figures quoted in vendor and training material do not converge,
+# which is exactly why this is a knob: "investigate if consistently above" 10%,
+# "acceptable for non-critical use" under 20%, "red flag" over 25%, VoIP under
+# 10%. None of them is cited here and none is an official limit. 10 is the
+# strictest of those lines for general use, so it is the default; 20 is
+# defensible on a network you have already decided to live with.
+#
+# CALIBRATION, over a corpus rather than one snapshot, because a single
+# snapshot's medians are weather. Across 33 snapshots spanning
+# 2026-08-29T14:24:49Z … 2026-08-31T06:07:00Z on one 4-AP deployment,
+# per-AP median ranges were:
+#
+#     AP-1 (02:00:00:00:00:01)   15.3 – 21.3 %
+#     AP-2 (02:00:00:00:00:02)   13.1 – 17.2 %
+#     AP-3 (02:00:00:00:00:03)   12.3 – 15.7 %
+#     AP-4 (02:00:00:00:00:04)    8.3 – 10.6 %   <- straddles the threshold
+#
+# At 10 this reports THREE of four in 19 snapshots and FOUR of four in 14,
+# because AP-4 crosses 10% about half the time. At 20 it reports the
+# busiest AP in 8 of 33 and nothing otherwise.
+#
+# One site cannot settle a threshold any more than it can settle a schema: 10
+# is the most commonly cited line, and this is what it does on one network.
+# If it is too noisy on yours, raise it.
+ap_retry_pct = 10.0
+
+# coverage.client_signal_sustained — the median hourly signal, per client, below
+# which the client is reported. dBm, so MORE NEGATIVE is worse and RAISING this
+# number reports MORE clients. That is the opposite direction from positive
+# shares and minimum gaps, which is exactly why the signed direction is stated
+# per key instead of inferred from the word "threshold".
+#
+# -72 is Juniper Mist's default for its Coverage SLE (Sourced: Mist product
+# updates of 7 October 2021, "the configured coverage SLE threshold (default
+# -72 dBm)"; linked from the guide named above). Other commonly quoted targets
+# disagree, and are not cited here: voice deployments are often specified at
+# -65 or -67, which is 5-7 dB stricter, while -80 is near the floor where
+# 802.11 stops working at all. There is no physical constant here; pick the
+# one that matches what the network is for.
+#
+# CALIBRATION against captured telemetry (snapshot 2026-09-01T00-24-23Z, 79
+# clients with >=3 settled buckets): -67 names 14 clients, -72 names 5, -75
+# names 3. The shipped value is deliberately not the one that names the fewest.
+client_signal_dbm = -72.0
+
+# roaming.client_alternate_ap_observed — two independent gates over AP-specific
+# medians from snapshot-sampled stat_sta.signal. These are NOT the Coverage
+# threshold under a second name: that rule uses settled vendor-hour buckets,
+# while this rule uses instantaneous observations grouped by physical AP
+# observer. Sharing a knob would silently couple two different instruments.
+#
+# Both defaults are ASSUMED review-list policy, with no authoritative value
+# claimed. -72 dBm requires the weaker historical AP-side median to cross the
+# review-list gate before a client enters the list; 6 dB is the minimum historical gap.
+# This deliberately omits a -65/-45 pair despite its 20 dB difference: the rule
+# optimizes for a small weak-link review list, not textbook sticky-client recall.
+#
+# Direction matters: RAISING the negative weak-signal number admits MORE
+# candidates; raising the positive delta admits FEWER. If the list is noisy,
+# lower roaming_weak_signal_dbm or raise roaming_signal_delta_db.
+roaming_weak_signal_dbm = -72.0
+roaming_signal_delta_db = 6.0
+
+# throughput.client_rate_concentrated_low — a client is reported when at least
+# `legacy_rate_share` of its samples sit at or below `legacy_rate_kbps`.
+#
+# TWO knobs because the finding is about a DISTRIBUTION, not a value. A single
+# low sample means nothing: measured on a real corpus, only 11 of 77 clients held
+# their rate within 1.5x across 53 samples and swings of 136x occur on ordinary
+# phones that are merely idle when the snapshot lands. What distinguishes a
+# genuinely slow client from an idle one is that the low rate PERSISTS.
+#
+# 6000 kbps is the lowest 802.11a/g OFDM rate: at or below it a client is either
+# using 802.11b rates or has fallen to the bottom of the OFDM set. 0.8 means four
+# samples in five, which is high on purpose — this rule should name the handful
+# of devices that are always slow, not every device that was ever idle.
+legacy_rate_kbps = 6000.0
+legacy_rate_share = 0.8
+
+# ap_health.cpu_elevated_above_baseline — percentage-point rise of a device's
+# recent 3-sample median CPU over its own prior baseline median (>= 9 samples).
+#
+# Self-relative on purpose (deletion test): a switch idling at 57% and an AP at
+# 10% cannot share a fixed ceiling without a hand-maintained per-model table.
+# 25.0 pp is ASSUMED policy, not a physical constant. Direction: raising this
+# positive delta suppresses findings; lowering it admits smaller rises.
+cpu_baseline_delta_pct = 25.0
+
+# capacity.airtime_not_self_sustained — median non-self channel airtime, percent
+# (`cu_total - cu_self_rx - cu_self_tx`), across >= 6 clocked `stat_device`
+# snapshots at or above which the radio is reported at Info/Low.
+#
+# ASSUMED policy (I26): commonly quoted channel-utilization congestion lines
+# span 50-80% total CU (not cited here), and non-self airtime is a subset (<=)
+# of total CU (Reasoned). Because `radio_table_stats.cu_*` carries an
+# undocumented trailing-average window (I4, `Window::Unknown`), this
+# threshold gates multi-snapshot corroboration at Info/Low, never a standalone
+# Warn verdict. Direction: raising this positive share suppresses findings;
+# lowering it admits more.
+airtime_not_self_pct = 40.0
+
+# governance.tx_power_band_imbalance — minimum 5 GHz (na) minus 2.4 GHz (ng)
+# transmit power delta (EIRP when both bands report antenna gain, else conducted
+# tx_power), in dB, below which an AP is reported for biasing dual-band clients
+# onto 2.4 GHz.
+#
+# REASONED / ASSUMED: free-space path loss at 2.4 GHz is about 6.5 to 7.7 dB
+# lower than at 5 GHz at the same distance (Reasoned: Friis, 20*log10 of the
+# frequency ratio), so matching the two cells means running 5 GHz higher than
+# 2.4 GHz by about that much. 6 dB as the line is common design practice
+# (Assumed; not cited here). Direction: raising this positive delta admits
+# more findings; lowering it suppresses them. Valid range: 0.0..=30.0.
+band_power_delta_db = 6.0
+
+# capacity.neighbor_cci_strong — minimum signal strength (dBm) for a fresh
+# neighboring BSS heard by an AP (`stat/rogueap`) on an overlapping channel to
+# be counted as strong co-channel / adjacent-channel interference.
+#
+# REASONED: 802.11 CCA preamble detect triggers around -82 dBm for co-channel
+# Wi-Fi; -72 dBm sits >= 10 dB above CCA detect so the neighboring BSS reliably
+# defers transmissions on this AP's channel. Direction: raising this negative
+# dBm number (less negative, e.g. -65) suppresses findings; lowering it (more
+# negative, e.g. -80) admits weaker neighbors. Valid range: -95.0..=-30.0.
+neighbor_cci_dbm = -72.0
+
+# roaming.client_ping_pong — minimum number of back-and-forth AP alternations
+# (A->B followed by B->A, etc.) on an unordered AP pair within any 1-hour
+# sliding window before a client is reported for ping-pong roaming.
+#
+# ASSUMED review-list policy (not a physical constant): 4 alternations in an
+# hour (5+ alternating cross-AP roams between the same two APs) separates
+# sustained boundary oscillation from normal walking between rooms. Direction:
+# raising this positive count suppresses findings; lowering it admits fewer
+# alternations. Valid range: 2..=100.
+roam_ping_pong_count = 4
+
+# throughput.client_tx_retry_sustained — median per-client `stat/sta`
+# `wifi_tx_retries_percentage` across >= 8 clocked snapshots at or above which
+# a wireless client is reported at Warn/Medium.
+#
+# ASSUMED: per-client TX retry percentages run higher than AP-wide
+# averages because a single sleeping or edge client can sit at 15-20% while
+# the radio average stays below 10%. 20.0% targets sustained per-client retry
+# pain rather than transient bursts. Direction: raising this positive share
+# suppresses findings; lowering it admits more clients. Valid range: 1.0..=100.0.
+client_tx_retry_pct = 20.0
+
+# ap_health.mesh_backhaul_degraded — minimum wireless mesh backhaul SNR in dB
+# (`stat/device` `uplink.rssi`, positive SNR in dB, NOT dBm) below which a
+# wirelessly meshed AP is reported at Warn/Medium.
+#
+# ASSUMED / REASONED: 20 dB SNR is a commonly quoted floor (not cited here)
+# for reliable 5 GHz wireless backhaul MCS rates; below 20 dB SNR, mesh hops
+# drop to low MCS and compound airtime cost across both backhaul and client
+# traffic.
+# Direction: raising this positive floor admits more mesh links; lowering it
+# suppresses findings. Valid range: 5.0..=50.0.
+mesh_min_snr_db = 20.0
+
+# ap_health.device_temperature_elevated — device chassis/SoC temperature in °C
+# (`stat/device` `general_temperature` when `has_temperature == true`) at or
+# above which a device is reported at Warn/High (with Info/High starting 10 °C
+# below this threshold).
+#
+# ASSUMED: UniFi switches and gateways commonly run 55–75 °C under
+# normal load; 85 °C is the actionable Warn line (75–85 °C Info). Direction:
+# raising this positive ceiling suppresses findings; lowering it admits cooler
+# devices. Valid range: 50.0..=110.0.
+device_temp_warn_c = 85.0
+
+# wan.health_degraded — WAN/internet probe latency in ms (`stat/health`
+# `www.latency`) at or above which >= 3 clocked snapshots (or >= 2x on the
+# newest snapshot) trigger Warn/High.
+#
+# ASSUMED policy: 50 ms targets sustained WAN latency elevation on terrestrial
+# broadband without firing on normal jitter; satellite or long-haul links
+# should raise this value. Direction: raising this positive ceiling suppresses
+# findings; lowering it admits lower latency. Valid range: 5.0..=2000.0.
+wan_latency_ms = 50.0
+
+
+# ---------------------------------------------------------------------------
+# [retention] — default horizons for `uniscope prune` (I31).
+#
+# `collect` never deletes data; the local log stays append-only until you run
+# `uniscope prune --apply` explicitly (or from a separate maintenance schedule).
+# `prune` without `--apply` is always a read-only dry run.
+#
+# Cutoffs are anchored on the newest readable clocked snapshot's timestamp
+# rather than the host wall clock, at least two readable clocked snapshots are
+# always kept, snapshots inside `ledger.jsonl` prediction windows are protected
+# unless `--allow-ledger-loss` is passed, and only verified closed monthly event
+# archives (`events/archive/YYYY-MM.jsonl.zst`) whose entire UTC month precedes
+# the cutoff are removed (active `events/all.jsonl` and `Gap` records stay
+# intact). Excluded from the ruleset fingerprint so adjusting local disk
+# retention never moves snapshot drift metadata.
+#
+# Assumed: 365d (~1.1 GB/yr of hourly snapshots and ~15-20 MB/yr of zstd
+# monthly event archives, extrapolated from ~130 KB/snapshot and 71.5 MB ->
+# 2.8 MB zstd over 65 days Measured on one 4-AP deployment) keeps a full year of
+# configuration, RF, and event history on ordinary disks while bounding
+# multi-year growth. Accepts `<N>d` or `<N>h` (>= 1h); `--older-than <DURATION>`
+# overrides both for a single `prune` run.
+[retention]
+snapshots = "365d"
+events = "365d"
+
+
+# ---------------------------------------------------------------------------
+# [output] — values that must never be printed in a report.
+#
+# Exclude-mode classification (below) means a device's whole object is
+# configuration unless listed as telemetry, which admits secret-bearing
+# vendor fields. An exhaustive redactor over an unversioned vendor object is
+# a standing leak the moment the vendor adds a key (I21), so redaction has
+# two independent arms:
+#
+#   1. `redact` — name patterns covering the families the vendor uses today.
+#   2. `opaque_min_len` — a NAME-INDEPENDENT backstop: any value that is a long
+#      opaque hex/base64 run is withheld regardless of its field name, and the
+#      check recurses into objects and arrays so a key nested under a benign
+#      name is caught too. This is the arm that survives a key we have never
+#      seen. Both base64 alphabets are accepted (`-_` and `+/=`).
+#
+# The CHANGE is always still reported; only the value is withheld. Measured
+# against the live corpus: these patterns match 16 of 312 field names (all
+# secret-adjacent or harmless to withhold), and the length floor of 48 catches
+# `syslog_key` (64 chars, present on 7 of 7 devices) with zero false positives.
+# The floor sits above Mongo-object-id length (24) on purpose, so `_id` and
+# `*_network_id` values — which you need to read — stay visible.
+#
+# Residuals, stated rather than hidden. Two remain: a SHORT secret in an
+# oddly-named field still prints (the backstop needs length to be confident),
+# and a secret that is not hex or base64 — a passphrase of ordinary words —
+# has no shape to detect and depends entirely on arm 1. Add a pattern here if
+# you find either.
+[output]
+redact = [
+  "x_*",           # the vendor's own secret-naming convention
+  "*key*",         # syslog_key, x_authkey, x_iapp_key, private_preshared_keys
+  "*token*",       # guest_token
+  "*secret*",
+  "*password*",
+  "*passphrase*",
+  "*psk*",
+  "*credential*",
+]
+opaque_min_len = 48
+
+# ---------------------------------------------------------------------------
+# [classify.*] — what counts as configuration.
+#
+# One section per config-bearing endpoint in the registry. Two modes:
+#
+#   mode = "all"      every field of every row is configuration.
+#   mode = "exclude"  every field is configuration EXCEPT `telemetry`.
+#
+# Exclude-mode is the load-bearing choice and the direction matters: when
+# Ubiquiti ships a NEW SETTING we catch it automatically, and when they ship a
+# new COUNTER it arrives as visible noise until listed here. An include-list
+# would fail the other way — silently missing new settings. Measured: an
+# include-list reported 1 of the 11 fields one console write changed.
+# Wrong-and-loud beats wrong-and-silent.
+#
+# `row_key` names the vendor field that identifies a row, so rows are matched
+# across snapshots by stable identity rather than array position.
+
+[classify.rest_wlanconf]
+mode = "all"
+row_key = "_id"
+
+[classify.rest_networkconf]
+mode = "all"
+row_key = "_id"
+
+# get_setting arrives already narrowed by the I21 projection (only allow-listed
+# settings objects are ever stored), so everything present is configuration.
+[classify.get_setting]
+mode = "all"
+row_key = "key"
+
+# stat_device is the problem child: the vendor mixes a device's settings and its
+# live readings in ONE object with no naming convention separating them, and
+# offers no config-only sibling (`GET rest/device` is 404 on 10.5.67 —
+# measured, with a control).
+#
+# EVIDENCE GRADE of the telemetry list below: a measured core plus a small
+# number of reasoned additions, itemized inline rather than blurred together.
+#
+# HOW THIS LIST IS DERIVED, and what the method cannot see.
+#
+#   The only sound positive oracle is the vendor's own `admin-activity`
+#   `updates[]` property paths: a field Ubiquiti itself records as a change is,
+#   by their own accounting, configuration. That direction is safe.
+#
+#   The inverse is not sound: "the vendor never logged it" does NOT make a
+#   field telemetry, because the vendor's log is partial — Measured: 5 fields
+#   on one console write that it omits.
+#
+#   "Churns during windows with no admin edits" is not sound either. It is
+#   biased: connect-state fields move when the CONTROLLER restarts, which
+#   coincides with admin activity, so an admin-quiet sample systematically
+#   excludes the fields that move during interesting events. Such a sample
+#   showed no uncovered churners until a controller migration produced 34.
+#
+#   One test needs no table and cannot go stale: a numeric field never
+#   observed to DECREASE across the corpus is a counter or a clock. It is
+#   checkable by hand from the raw log; this binary ships no command that
+#   sweeps per-field monotonicity.
+#
+#   Three limits on that test:
+#     * It is a detector, not a method. Several entries below are still hand
+#       judgment.
+#     * It is blind to telemetry that decreases. `next_interval` (38 -> 30) and
+#       `min_inform_interval_seconds` (30 -> 45 -> 30) are real readings this
+#       test would never surface.
+#     * Its false-positive guard is the positive oracle, which is partial. A
+#       numeric SETTING an operator only ever raises, which the vendor omits
+#       from its log, would be demoted to silence. No such field exists in
+#       this corpus.
+#
+#   A third class neither test can see: fields whose PRESENCE or
+#   SERIALIZATION changes because the controller's own serializer changed.
+#   Measured twice — `stp_priority` 32768 -> "32768" across a console write,
+#   and five fields flipping presence when the controller upgraded itself.
+#   Those were settled by hand: 3 to telemetry, 2 kept as configuration.
+#
+#   Corpus, named because a count over a living log decays on its own: 19
+#   snapshots collected 2026-08-29T14:24:49Z … 2026-08-30T16:07:01Z, 7 devices.
+#   Of the 21 config-classified fields that moved anywhere in it, 6 are
+#   confirmed configuration by the vendor's own log, 8 are listed below as
+#   telemetry, and 7 are kept as configuration on semantic grounds despite the
+#   vendor never logging them — the conservative direction. (The vendor's log
+#   holds 31 property paths across 23 distinct top-level fields over its whole
+#   ~4-week retention; only 9 of those paths fall inside this snapshot window,
+#   so the positive oracle is drawn from a deeper interval than the churn
+#   analysis and the two must not be quoted as one figure.)
+#
+#   Reasoned (marked inline) — present in the corpus but static across the
+#   observed windows; classified as readings on their semantics. Each is a
+#   place a longer capture could overturn this file.
+#
+# Fields that never churn and carry no reading semantics are deliberately NOT
+# listed — leaving them classified as config costs nothing while they hold
+# still, and makes them visible the day they move.
+[classify.stat_device]
+mode = "exclude"
+row_key = "mac"
+telemetry = [
+  # byte counters and their deltas/rates
+  "bytes", "bytes-d", "bytes-r", "tx_bytes", "rx_bytes", "tx_bytes-d", "rx_bytes-d",
+  # time, liveness, provisioning bookkeeping
+  "uptime", "_uptime", "uptime_stats", "last_seen", "next_interval",
+  "provisioned_at", "last_successful_config_application_time",
+  # inform-session clocks — Measured STRUCTURALLY: none of the four was ever
+  # observed to DECREASE
+  # across the corpus. `connected_at`, `start_connected_millis` and
+  # `start_disconnected_millis` moved on 7 of 7 devices in the migration pair
+  # and `disconnected_at` on 4, so the four of them produced 25 of that window's
+  # 35 lines. They reset when the CONTROLLER restarts while device `uptime`
+  # keeps climbing.
+  "connected_at", "disconnected_at",
+  "start_connected_millis", "start_disconnected_millis",
+  # Reasoned: a controller-side flag for "this device's local config differs
+  # from what we provisioned" — provisioning state, not a setting. Measured
+  # behaviour is narrower than that gloss: absent on all 7 devices for 13
+  # snapshots, then `false` on the two switches only. It never flipped and was
+  # never observed true here, so the semantics are Reasoned and the
+  # materialization is what was Measured.
+  "local_config_changed",
+  # config-version stamps and ephemeral captive-portal session tokens — Measured:
+  # `known_cfgversion` moves in 4 quiet device-pairs, and `guest_token` rotated
+  # on `U6 IW` across a reboot (`2026-12-10T22:07Z`) and on `AC Mesh` and
+  # `U6 Pro` during an SSID reprovision (`2026-12-12T20:48Z`, Network 11.1.61)
+  # with no device setting edit. `[output].redact` still matches `*token*` if an
+  # overlay opts `guest_token` back into `also_config`.
+  "cfgversion", "known_cfgversion", "guest_token",
+  # nested reading blobs
+  "stat", "sys_stats", "system-stats", "storage",
+  # per-radio / per-vap / per-uplink reading tables.
+  "radio_table_stats", "vap_table",
+  #
+  # port_table is deliberately NOT here. It is configuration with reading leaves
+  # inside it — the same object carries `poe_mode`, `name`, `enable`, `op_mode`
+  # alongside `rx_bytes` and `poe_current` — so excluding it wholesale would
+  # hide per-port configuration. Measured 2026-08-30T11:07Z: a controller
+  # upgrade renamed port 5 on two access points, a change only this table shows.
+  #
+  # `port_overrides` — the vendor's override store, which would have carried it
+  # — is ABSENT on 6 of 7 live devices and present-but-empty on the seventh.
+  # Those are different facts (rule 3a), and the honest reading of an "overrides"
+  # field being absent is that nobody has ever overridden a port, which is why it
+  # could never have covered this.
+  #
+  # The reading leaves are listed by PATH below. Measured on the initial 10.5.67
+  # corpus: of 72 distinct port subfields, 23 moved and 49 held still — so the
+  # config-shaped ones are covered by omission, exactly as at the top level.
+  #
+  # That initial 23-pattern pass matched the 23 moved fields by coincidence, not
+  # identity (they differed on `name`, deliberately kept as config, and
+  # `port_table[*].satisfaction`, listed on Reasoned grounds); subsequent
+  # Network 11.x captures added 11 negotiated link/RSTP readings below (34
+  # `port_table[*]` patterns total).
+  "port_table[*].rx_bytes", "port_table[*].tx_bytes", "port_table[*].bytes-r",
+  "port_table[*].rx_bytes-r", "port_table[*].tx_bytes-r",
+  "port_table[*].rx_packets", "port_table[*].tx_packets",
+  "port_table[*].rx_multicast", "port_table[*].tx_multicast",
+  "port_table[*].rx_broadcast", "port_table[*].tx_broadcast",
+  # `tx_dropped` is listed beside its twin `rx_dropped`. It is a monotonic
+  # counter (Measured: 3102 → 3519 over one day on a quiet switch); unlisted,
+  # it would draw the tool's loudest marker for incrementing.
+  "port_table[*].rx_dropped", "port_table[*].tx_dropped",
+  # PoE draw and negotiated rates: instantaneous readings. `poe_mode`,
+  # `poe_enable` and `poe_caps` are absent from this list on purpose — those are
+  # the knobs, and they are what this classification exists to make visible.
+  "port_table[*].poe_current", "port_table[*].poe_power", "port_table[*].poe_voltage",
+  "port_table[*].rx_rate", "port_table[*].tx_rate",
+  "port_table[*].rx_rate-max", "port_table[*].tx_rate-max",
+  # Negotiated link state (`up`, `speed`, `full_duplex`, `flowctrl_*`) and
+  # operational RSTP edge state (`stp_edge_*`): physical/protocol readings, not
+  # settings (`enable`, `autoneg`, `op_mode`, `stp_port_mode`, and `name` stay
+  # classified as configuration). Measured on Network 11.x (`2026-12-09T20:07Z`):
+  # a 1-hour peer sleep on `U6 IW` Port 2 toggled `up`, `full_duplex`, and
+  # `flowctrl_rx/tx` `true -> false -> true` without any admin edit, while
+  # wireless mesh re-parenting toggled `stp_edge_port` and `stp_edge_transition_*`.
+  "port_table[*].speed",
+  "port_table[*].up", "port_table[*].full_duplex",
+  "port_table[*].flowctrl_rx", "port_table[*].flowctrl_tx",
+  "port_table[*].stp_edge_port",
+  "port_table[*].stp_edge_transition_time", "port_table[*].stp_edge_transition_timestamp",
+  # per-port liveness, flap/STP counters, and learned state (`link_down_count`,
+  # `stp_state_change_count`, and `satisfaction_reason` Measured moving across
+  # quiet windows on Network 11.x; `ap_health.port_errors_or_flaps_climbing`
+  # reads flap/STP counters directly from raw `stat_device`, not config projection).
+  "port_table[*].last_connection", "port_table[*].port_delta",
+  "port_table[*].mac_table_count",
+  "port_table[*].link_down_count", "port_table[*].stp_state_change_count",
+  # `port_table[*].satisfaction` is Reasoned (sibling of top-level `satisfaction`).
+  "port_table[*].satisfaction", "port_table[*].satisfaction_reason",
+  # `downlink_table` is the parent-side mirror of `uplink_table`. In the 10.5.67
+  # fixture it held only static wired port rows and `[]` on APs; on a wireless
+  # mesh parent AP (Measured across 134 snapshots over 7d on Network 11.x) it
+  # carries 27 live RF/byte/latency counters (`rx_bytes`, `tx_bytes`, `uptime`,
+  # `wifi_tx_attempts`, `rssi`, `signal`, `ccq`, `wifi_tx_latency_mov.*`) that
+  # increment on every snapshot. `last_uplink`, `uplink_ap_mac`, `uplink_bssid`,
+  # `parent_device`, `vwire_vap_table`, and `observed_radio_channels` are the
+  # matching mesh/operating-channel runtime observation fields (Measured moving
+  # 9 lines per automatic wireless mesh re-parenting on Network 11.x while
+  # `radio_table` stayed untouched).
+  "uplink", "uplink_table", "downlink_table", "network_table",
+  "last_uplink", "uplink_ap_mac", "uplink_bssid", "parent_device",
+  "vwire_vap_table", "observed_radio_channels",
+  # Network 11.x path-monitoring probe results (`jitter_us*`, `latency_us*`,
+  # `loss_pcm_ema`, `last_update_ts`, `samples`, `state`). Measured moving in
+  # 532 of 532 device-intervals (4 APs x 133 intervals over 7d). Scoped to
+  # `pathmon.targets` rather than `pathmon` wholesale so `pathmon.interval` and
+  # `pathmon.ema_samples` stay classified as configuration.
+  "pathmon.targets",
+  # associated-client counts. Both the *num_sta family AND the device-class
+  # counters. `num_mobile` is Measured (moves in 2 quiet device-pairs):
+  # unlisted, it would fire UNLOGGED — the tool's loudest word — on
+  # `num_mobile 1 → 2` over a quiet window. `num_desktop`/`num_handheld` are
+  # Reasoned: same vendor family, same gateway-only presence, never observed
+  # moving in this corpus, listed so the same trap cannot spring on the two
+  # siblings.
+  # NOTE `*num_sta` is the only TELEMETRY pattern here that is not anchored to a
+  # depth: `*` crosses `.` and `[` by design, so it matches at any depth. (The
+  # `[output].redact` globs also match at any depth, deliberately: a secret
+  # nested inside an object is still a secret.) Nested `num_sta` leaves DO
+  # exist in this corpus — `network_table[].num_sta`,
+  # `radio_table_stats[].*num_sta`, `vap_table[].num_sta` — and are
+  # unaffected only because their PARENTS are
+  # excluded wholesale. So one `also_config = ["network_table"]` in a user
+  # overlay would make this hole fire, invisibly. That is closer than "nothing
+  # is affected today" suggests, and worth writing down at its real distance.
+  "*num_sta", "num_mobile", "num_desktop", "num_handheld",
+  # experience and environmentals
+  "satisfaction", "general_temperature", "temperatures", "total_used_power",
+  # transient controller-side state (`disconnection_reason` Measured clearing
+  # `"MISSED_INFORM, last_seen ..."` -> absent over quiet intervals;
+  # `dns_shield_server_list_hash` and `last_downtime_stats` Measured updating on
+  # Cloud Gateway Ultra across Network 11.x quiet windows without admin action).
+  "state", "state_expire", "watched", "watched_timeout",
+  "disconnection_reason", "missed_inform_interval", "last_config_applied_successfully",
+  "dns_shield_server_list_hash", "last_downtime_stats", "wan_magic_subscription",
+  # Reasoned: observed to move only across a config-write boundary, but they
+  # describe provisioning/upgrade progress rather than desired state.
+  "prev_non_busy_state", "upgrade_state",
+  # `min_inform_interval_seconds` is Measured: it moves 30 → 45 → 30 on the
+  # switch, and the 45 → 30 transition lands inside a quiet pair.
+  # The two `connect_request_*` fields are Reasoned: an ephemeral
+  # inform-connection source address and port, static in the observed windows.
+  "connect_request_ip", "connect_request_port", "min_inform_interval_seconds",
+  # Measured: a derived boot epoch that jittered 1780368050 → 1780368056 on one
+  # access point — six seconds of drift in something that is definitionally not a
+  # setting.
+  "startup_timestamp",
+  # RF scan clocks. Definitionally readings: WHEN a scan ran, not a decision
+  # anyone made. Measured — all three mains-powered APs stamp these within
+  # milliseconds of each other once a day, so unlisted they move 6 times in
+  # a 24h window and each draws `⚠ UNLOGGED`. Same category as
+  # `startup_timestamp` above: a field that cannot be configured.
+  "spectrum_scan_timestamp",
+  "quick_scan_state",
+  # IDS/IPS ruleset and engine version reports — a download, not a decision.
+  # Measured precisely, because the obvious summary is wrong: within
+  # `ids_ips_signature` only `sha_256` and `update_time` moved, the latter by
+  # exactly 86,400,000 ms (a daily rules pull); `rule_count` held at 32891 on
+  # both sides and `signature_type`/`is_activating` did not move at all.
+  # `suricata_version` went absent -> 6 and then held, so it materialized rather
+  # than moved. The operator-facing IDS/IPS knobs (detection mode, active
+  # categories) live in site settings, not in this blob (Sourced: Ubiquiti's
+  # IDS/IPS help article).
+  "ids_ips_signature", "suricata_version",
+  # gateway-side live tables. The three speedtest fields are ENUMERATED, not
+  # globbed: `speedtest-*` would have been shorter and would have contradicted
+  # the `wan2` rule immediately below it — a wildcard over a vendor namespace
+  # swallows a future operator-settable sibling SILENTLY, which is the one
+  # failure direction exclude-mode exists to avoid. All three are present in
+  # this corpus, so each is listed by name.
+  # `wan2` is deliberately NOT listed: it appears nowhere here, and a pattern
+  # for a field we have never observed is a guess wearing a measurement's
+  # clothes.
+  "speedtest-status", "speedtest-status-saved", "speedtest-pending-interfaces",
+  "wan1",
+  "dhcp_excluded_ip_list", "firewall_hits_state",
+  "ipv4_active_leases", "ipv4_lease_expiration_timestamp_seconds",
+]

@@ -1,0 +1,32 @@
+# Rust
+/target/
+**/*.rs.bk
+
+# Captured-but-unredacted network data. Fixtures under tests/fixtures/ are
+# redacted by tools/redact-fixtures.py and guarded by tests/test_fixtures_redacted.py;
+# anything landing in these paths is raw and must never be committed.
+/capture/
+/private/
+*.raw.json
+*.unredacted.json
+
+# Local logs produced by `collect`
+/log/
+*.snapshot.json
+*.json.zst
+
+# Local working files
+/LOOPS.md
+/local/
+
+# Editor / OS / local agent scratch
+/.pi/
+.DS_Store
+*.swp
+.idea/
+.vscode/
+
+# Python caches
+__pycache__/
+*.pyc
+.venv/

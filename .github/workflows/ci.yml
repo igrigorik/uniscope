@@ -1,0 +1,144 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  gate:
+    name: Gate (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Install Rust toolchain (1.94.0)
+        uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master as of 2026-12-04
+        with:
+          toolchain: "1.94.0"
+          components: rustfmt, clippy
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+
+      - name: Run gate (Unix)
+        if: runner.os != 'Windows'
+        run: ./tools/gate.sh
+
+      - name: Run gate (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $PSNativeCommandUseErrorActionPreference = $true
+          cargo fmt --check
+          cargo clippy --locked --all-targets -- -D warnings
+          $env:RUSTDOCFLAGS = "-D warnings"
+          cargo doc --no-deps --locked
+          cargo test --locked
+          python tests/test_fixtures_redacted.py
+
+      # install.sh is tested on Linux below; this is its Windows counterpart,
+      # run against an archive made from the binary the tests just built.
+      - name: Test the Windows installer
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $version = (Select-String -Path Cargo.toml -Pattern '^version = "(.*)"$' | Select-Object -First 1).Matches[0].Groups[1].Value
+          $stage = Join-Path $env:RUNNER_TEMP "uniscope-v$version-x86_64-pc-windows-msvc"
+          New-Item -ItemType Directory -Path $stage -Force | Out-Null
+          Copy-Item target\debug\uniscope.exe $stage
+          Compress-Archive -Path $stage -DestinationPath "$stage.zip" -Force
+          # Under the PowerShell that ships with Windows, then PowerShell 7.
+          powershell -NoProfile -ExecutionPolicy Bypass -File tools\test-install.ps1 -Archive "$stage.zip" -Tag "v$version"
+          if ($LASTEXITCODE -ne 0) { throw "tools\test-install.ps1 failed under Windows PowerShell" }
+          pwsh -NoProfile -File tools\test-install.ps1 -Archive "$stage.zip" -Tag "v$version"
+          if ($LASTEXITCODE -ne 0) { throw "tools\test-install.ps1 failed under PowerShell 7" }
+
+  skill-and-packaging:
+    name: Skill boundary, plugin & onboarding smoke test
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Install Rust toolchain (1.94.0)
+        uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master as of 2026-12-04
+        with:
+          toolchain: "1.94.0"
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+
+      # What the skill's files may contain, and whether their links resolve,
+      # is checked by tests/skill_bundle.rs on every platform. This step
+      # checks the one thing that test does not: the plugin manifest.
+      - name: Verify the plugin manifest points at the skill
+        run: |
+          python3 - <<'PY'
+          import json, pathlib, sys
+
+          errors = []
+          manifest = json.loads(pathlib.Path(".claude-plugin/marketplace.json").read_text(encoding="utf-8"))
+          plugins = manifest.get("plugins", [])
+          if not plugins:
+              errors.append(".claude-plugin/marketplace.json: missing plugins array")
+          else:
+              src = pathlib.Path(plugins[0]["source"])
+              for sk in plugins[0].get("skills", []):
+                  target = (src / sk / "SKILL.md").resolve()
+                  if not target.is_file():
+                      errors.append(f".claude-plugin/marketplace.json: missing skill file {target}")
+
+          if errors:
+              print("Plugin manifest check FAILED:", file=sys.stderr)
+              for err in errors:
+                  print(f"  {err}", file=sys.stderr)
+              sys.exit(1)
+
+          print("Plugin manifest check PASSED")
+          PY
+
+      - name: Smoke-test uniscope skills add and doctor in throwaway HOME
+        run: |
+          set -euo pipefail
+          cargo build --locked
+          bin="./target/debug/uniscope"
+          want="uniscope $(python3 -c 'import tomllib, pathlib; print(tomllib.loads(pathlib.Path("Cargo.toml").read_text())["package"]["version"])')"
+          got="$("$bin" --version)"
+          test "$got" = "$want" || { echo "version mismatch: got '$got', want '$want'"; exit 1; }
+
+          sk="$(mktemp -d)"
+          trap 'rm -rf "$sk"' EXIT
+          mkdir -p "$sk/.claude"
+          HOME="$sk" XDG_CONFIG_HOME="$sk/.config" XDG_DATA_HOME="$sk/.local/share" "$bin" skills add
+          # The whole skill directory is installed: SKILL.md and its reference pages.
+          diff -r skills/uniscope "$sk/.agents/skills/uniscope"
+          test -f "$sk/.agents/skills/uniscope/references/commands.md"
+          test -L "$sk/.claude/skills/uniscope"
+          HOME="$sk" XDG_CONFIG_HOME="$sk/.config" XDG_DATA_HOME="$sk/.local/share" "$bin" doctor --json >/dev/null
+          test ! -d "$sk/.local/share/uniscope"
+          sh -n tools/install.sh
+          ./tools/test-install.sh
+          # Build the crate from its packaged form, so a file the build needs
+          # cannot be left out of the package without CI noticing.
+          cargo package --locked
+          # Every release target's dependencies must carry a licence text, so
+          # a dependency that lacks one is caught here and not at release.
+          for target in aarch64-apple-darwin x86_64-apple-darwin x86_64-unknown-linux-musl \
+            aarch64-unknown-linux-musl x86_64-pc-windows-msvc; do
+            python3 tools/third-party-notices.py --target "$target" --output "$sk/notices-$target.txt"
+            grep -q '^zstd-sys .*: zstd/LICENSE$' "$sk/notices-$target.txt"
+          done
+          echo "Packaging & onboarding smoke test PASSED"

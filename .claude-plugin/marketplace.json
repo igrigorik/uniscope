@@ -1,0 +1,16 @@
+{
+  "name": "uniscope",
+  "description": "A read-only flight recorder and differential-diagnosis CLI for UniFi WiFi. Observes, records, grades; never mutates.",
+  "owner": {
+    "name": "Ilya Grigorik"
+  },
+  "plugins": [
+    {
+      "name": "uniscope",
+      "description": "Diagnose a UniFi wireless network with the uniscope CLI: read findings with falsifiers, separate RF from wired/mesh/WAN faults, track config history, and pre-commit falsifiable predictions.",
+      "source": "./skills",
+      "strict": false,
+      "skills": ["./uniscope"]
+    }
+  ]
+}

@@ -1,0 +1,6 @@
+# Pinned so every contributor and CI job builds with the same compiler: the
+# crate uses standard-library APIs stabilised in 1.94 (`File::lock`), and
+# clippy's lint set changes between releases.
+[toolchain]
+channel = "1.94.0"
+components = ["clippy", "rustfmt"]

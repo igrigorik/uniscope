@@ -1,0 +1,13 @@
+#!/bin/sh
+# The gate is the commit gate. This exists because a commit landed over a RED
+# gate: the invocation was `./tools/gate.sh | tail -2 && git commit`, and piping
+# to `tail` replaces the gate's exit status with tail's, which is always 0.
+#
+# Same failure class as reading an empty grep as "tests passed" — a check whose
+# negative result cannot reach the thing it is supposed to stop. Rule 2a.
+OUT="$(mktemp)" || exit 2
+trap 'rm -f "$OUT"' EXIT
+if ! ./tools/gate.sh >"$OUT" 2>&1; then
+    cat "$OUT" >&2
+    exit 1
+fi

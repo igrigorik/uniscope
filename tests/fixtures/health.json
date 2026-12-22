@@ -1,0 +1,182 @@
+[
+ {
+  "subsystem": "wlan",
+  "status": "ok",
+  "num_adopted": 4,
+  "num_sta": null,
+  "tx_bytes_r": 87556,
+  "rx_bytes_r": 13143,
+  "latency": null,
+  "wan_ip": null,
+  "gateways": null,
+  "extra": {
+   "num_adopted": 4,
+   "num_ap": 4,
+   "num_disabled": 0,
+   "num_disconnected": 0,
+   "num_guest": 0,
+   "num_iot": 16,
+   "num_pending": 0,
+   "num_user": 66,
+   "rx_bytes-r": 13143,
+   "status": "ok",
+   "subsystem": "wlan",
+   "tx_bytes-r": 87556
+  }
+ },
+ {
+  "subsystem": "wan",
+  "status": "ok",
+  "num_adopted": 1,
+  "num_sta": 71,
+  "tx_bytes_r": 2081,
+  "rx_bytes_r": 2667,
+  "latency": null,
+  "wan_ip": "198.51.100.1",
+  "gateways": [
+   "198.51.100.2"
+  ],
+  "extra": {
+   "asn": 64496,
+   "gateways": [
+    "198.51.100.2"
+   ],
+   "gw_mac": "02:00:00:00:03:c2",
+   "gw_name": "device-4",
+   "gw_system-stats": {
+    "cpu": "21.4",
+    "mem": "68.5",
+    "uptime": "5637227"
+   },
+   "gw_version": "version-4",
+   "isp_name": "<redacted>",
+   "isp_organization": "<redacted>",
+   "nameservers": [],
+   "netmask": "255.255.224.0",
+   "num_adopted": 1,
+   "num_disconnected": 0,
+   "num_gw": 1,
+   "num_pending": 0,
+   "num_sta": 71,
+   "rx_bytes-r": 2667,
+   "status": "ok",
+   "subsystem": "wan",
+   "tx_bytes-r": 2081,
+   "uptime_stats": {
+    "WAN": {
+     "alerting_monitors": [
+      {
+       "availability": 100.0,
+       "latency_average": 1,
+       "target": "ping.ui.com",
+       "type": "icmp"
+      },
+      {
+       "availability": 100.0,
+       "latency_average": 1,
+       "target": "1.1.1.1",
+       "type": "dns"
+      },
+      {
+       "availability": 100.0,
+       "latency_average": 10,
+       "target": "8.8.8.8",
+       "type": "dns"
+      }
+     ],
+     "availability": 100.0,
+     "latency_average": 1,
+     "monitors": [
+      {
+       "availability": 100.0,
+       "latency_average": 3,
+       "target": "www.microsoft.com",
+       "type": "icmp"
+      },
+      {
+       "availability": 100.0,
+       "latency_average": 5,
+       "target": "google.com",
+       "type": "icmp"
+      },
+      {
+       "availability": 100.0,
+       "latency_average": 1,
+       "target": "1.1.1.1",
+       "type": "icmp"
+      }
+     ],
+     "time_period": 86400,
+     "uptime": 5637010
+    }
+   },
+   "wan_ip": "198.51.100.1"
+  }
+ },
+ {
+  "subsystem": "www",
+  "status": "ok",
+  "num_adopted": null,
+  "num_sta": null,
+  "tx_bytes_r": 2081,
+  "rx_bytes_r": 2667,
+  "latency": 1.0,
+  "wan_ip": null,
+  "gateways": null,
+  "extra": {
+   "drops": 2,
+   "gw_mac": "02:00:00:00:03:c2",
+   "latency": 1,
+   "rx_bytes-r": 2667,
+   "speedtest_lastrun": 1787476430,
+   "speedtest_ping": 2,
+   "speedtest_status": "Success",
+   "status": "ok",
+   "subsystem": "www",
+   "tx_bytes-r": 2081,
+   "uptime": 5617053,
+   "xput_down": 935.0,
+   "xput_up": 957.0
+  }
+ },
+ {
+  "subsystem": "lan",
+  "status": "ok",
+  "num_adopted": 5,
+  "num_sta": null,
+  "tx_bytes_r": 15681,
+  "rx_bytes_r": 3639,
+  "latency": null,
+  "wan_ip": null,
+  "gateways": null,
+  "extra": {
+   "lan_ip": null,
+   "num_adopted": 5,
+   "num_disconnected": 0,
+   "num_guest": 0,
+   "num_iot": 1,
+   "num_pending": 0,
+   "num_sw": 5,
+   "num_user": 5,
+   "rx_bytes-r": 3639,
+   "status": "ok",
+   "subsystem": "lan",
+   "tx_bytes-r": 15681
+  }
+ },
+ {
+  "subsystem": "vpn",
+  "status": "unknown",
+  "num_adopted": null,
+  "num_sta": null,
+  "tx_bytes_r": null,
+  "rx_bytes_r": null,
+  "latency": null,
+  "wan_ip": null,
+  "gateways": null,
+  "extra": {
+   "status": "unknown",
+   "subsystem": "vpn"
+  }
+ }
+]

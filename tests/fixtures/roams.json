@@ -1,0 +1,941 @@
+[
+ {
+  "id": "f00000000000000000000013",
+  "key": "CLIENT_ROAMED_2",
+  "message_raw": "{CLIENT} roamed from {DEVICE_FROM} to {DEVICE_TO}. Connection Info: {WIFI_STATS}. Roaming Decision: {PREVIOUS_SIGNAL_STRENGTH} dBm to {SIGNAL_STRENGTH} dBm.",
+  "parameters": {
+   "CHANNEL": {
+    "id": "02:00:00:00:18:6a",
+    "name": "157",
+    "not_actionable": true
+   },
+   "CHANNEL_WIDTH": {
+    "id": "02:00:00:00:18:6a",
+    "name": "40"
+   },
+   "CLIENT": {
+    "device_fingerprint_id": 1,
+    "fingerprint_source": 0,
+    "hostname": "client-2",
+    "id": "02:00:00:00:18:6a",
+    "ip": "192.168.1.22",
+    "name": "client 00:6a"
+   },
+   "CONSOLE_NAME": {
+    "id": "device-4",
+    "name": "device-4"
+   },
+   "DEVICE_FROM": {
+    "device_fingerprint_id": 2,
+    "fingerprint_source": 0,
+    "id": "02:00:00:00:04:a2",
+    "ip": "192.168.1.12",
+    "model": "model-16",
+    "model_name": "model-8",
+    "name": "device-3",
+    "version": "version-1"
+   },
+   "DEVICE_TO": {
+    "device_fingerprint_id": 3,
+    "fingerprint_source": 0,
+    "id": "02:00:00:00:01:e8",
+    "ip": "192.168.1.10",
+    "model": "model-17",
+    "model_name": "model-18",
+    "name": "device-1",
+    "version": "version-1"
+   },
+   "PREVIOUS_CHANNEL": {
+    "id": "02:00:00:00:18:6a",
+    "name": "149",
+    "not_actionable": true
+   },
+   "PREVIOUS_CHANNEL_WIDTH": {
+    "id": "02:00:00:00:18:6a",
+    "name": "40"
+   },
+   "PREVIOUS_RADIO_BAND": {
+    "id": "02:00:00:00:18:6a",
+    "name": "na"
+   },
+   "PREVIOUS_SIGNAL_STRENGTH": {
+    "id": "02:00:00:00:18:6a",
+    "name": "-81",
+    "not_actionable": true
+   },
+   "RADIO_BAND": {
+    "id": "02:00:00:00:18:6a",
+    "name": "na"
+   },
+   "SIGNAL_STRENGTH": {
+    "id": "02:00:00:00:18:6a",
+    "name": "-77",
+    "not_actionable": true
+   },
+   "WIFI_STATS": {
+    "id": "02:00:00:00:18:6a",
+    "name": "Ch. 157 (5 GHz, 40 MHz), -77 dBm",
+    "not_actionable": true
+   },
+   "WLAN": {
+    "id": "f00000000000000000000004",
+    "name": "ssid-2"
+   }
+  },
+  "target": "CLIENT",
+  "timestamp": 1787460157062
+ },
+ {
+  "id": "f00000000000000000000014",
+  "key": "CLIENT_ROAMED_2",
+  "message_raw": "{CLIENT} roamed from {DEVICE_FROM} to {DEVICE_TO}. Connection Info: {WIFI_STATS}. Roaming Decision: {PREVIOUS_SIGNAL_STRENGTH} dBm to {SIGNAL_STRENGTH} dBm.",
+  "parameters": {
+   "CHANNEL": {
+    "id": "02:00:00:00:18:6a",
+    "name": "149",
+    "not_actionable": true
+   },
+   "CHANNEL_WIDTH": {
+    "id": "02:00:00:00:18:6a",
+    "name": "40"
+   },
+   "CLIENT": {
+    "device_fingerprint_id": 1,
+    "fingerprint_source": 0,
+    "hostname": "client-2",
+    "id": "02:00:00:00:18:6a",
+    "ip": "192.168.1.22",
+    "name": "client 00:6a"
+   },
+   "CONSOLE_NAME": {
+    "id": "device-4",
+    "name": "device-4"
+   },
+   "DEVICE_FROM": {
+    "device_fingerprint_id": 3,
+    "fingerprint_source": 0,
+    "id": "02:00:00:00:01:e8",
+    "ip": "192.168.1.10",
+    "model": "model-17",
+    "model_name": "model-18",
+    "name": "device-1",
+    "version": "version-1"
+   },
+   "DEVICE_TO": {
+    "device_fingerprint_id": 2,
+    "fingerprint_source": 0,
+    "id": "02:00:00:00:04:a2",
+    "ip": "192.168.1.12",
+    "model": "model-16",
+    "model_name": "model-8",
+    "name": "device-3",
+    "version": "version-1"
+   },
+   "PREVIOUS_CHANNEL": {
+    "id": "02:00:00:00:18:6a",
+    "name": "157",
+    "not_actionable": true
+   },
+   "PREVIOUS_CHANNEL_WIDTH": {
+    "id": "02:00:00:00:18:6a",
+    "name": "40"
+   },
+   "PREVIOUS_RADIO_BAND": {
+    "id": "02:00:00:00:18:6a",
+    "name": "na"
+   },
+   "PREVIOUS_SIGNAL_STRENGTH": {
+    "id": "02:00:00:00:18:6a",
+    "name": "-77",
+    "not_actionable": true
+   },
+   "RADIO_BAND": {
+    "id": "02:00:00:00:18:6a",
+    "name": "na"
+   },
+   "SIGNAL_STRENGTH": {
+    "id": "02:00:00:00:18:6a",
+    "name": "-82",
+    "not_actionable": true
+   },
+   "WIFI_STATS": {
+    "id": "02:00:00:00:18:6a",
+    "name": "Ch. 149 (5 GHz, 40 MHz), -82 dBm",
+    "not_actionable": true
+   },
+   "WLAN": {
+    "id": "f00000000000000000000004",
+    "name": "ssid-2"
+   }
+  },
+  "target": "CLIENT",
+  "timestamp": 1787460149917
+ },
+ {
+  "id": "f00000000000000000000015",
+  "key": "CLIENT_ROAMED_2",
+  "message_raw": "{CLIENT} roamed from {DEVICE_FROM} to {DEVICE_TO}. Connection Info: {WIFI_STATS}. Roaming Decision: {PREVIOUS_SIGNAL_STRENGTH} dBm to {SIGNAL_STRENGTH} dBm.",
+  "parameters": {
+   "CHANNEL": {
+    "id": "02:00:00:00:18:6a",
+    "name": "157",
+    "not_actionable": true
+   },
+   "CHANNEL_WIDTH": {
+    "id": "02:00:00:00:18:6a",
+    "name": "40"
+   },
+   "CLIENT": {
+    "device_fingerprint_id": 1,
+    "fingerprint_source": 0,
+    "hostname": "client-2",
+    "id": "02:00:00:00:18:6a",
+    "ip": "192.168.1.22",
+    "name": "client 00:6a"
+   },
+   "CONSOLE_NAME": {
+    "id": "device-4",
+    "name": "device-4"
+   },
+   "DEVICE_FROM": {
+    "device_fingerprint_id": 4,
+    "fingerprint_source": 0,
+    "id": "02:00:00:00:07:93",
+    "ip": "192.168.1.15",
+    "model": "model-19",
+    "model_name": "model-14",
+    "name": "device-6",
+    "version": "version-1"
+   },
+   "DEVICE_TO": {
+    "device_fingerprint_id": 3,
+    "fingerprint_source": 0,
+    "id": "02:00:00:00:01:e8",
+    "ip": "192.168.1.10",
+    "model": "model-17",
+    "model_name": "model-18",
+    "name": "device-1",
+    "version": "version-1"
+   },
+   "PREVIOUS_CHANNEL": {
+    "id": "02:00:00:00:18:6a",
+    "name": "44",
+    "not_actionable": true
+   },
+   "PREVIOUS_CHANNEL_WIDTH": {
+    "id": "02:00:00:00:18:6a",
+    "name": "80"
+   },
+   "PREVIOUS_RADIO_BAND": {
+    "id": "02:00:00:00:18:6a",
+    "name": "na"
+   },
+   "PREVIOUS_SIGNAL_STRENGTH": {
+    "id": "02:00:00:00:18:6a",
+    "name": "-77",
+    "not_actionable": true
+   },
+   "RADIO_BAND": {
+    "id": "02:00:00:00:18:6a",
+    "name": "na"
+   },
+   "SIGNAL_STRENGTH": {
+    "id": "02:00:00:00:18:6a",
+    "name": "-73",
+    "not_actionable": true
+   },
+   "WIFI_STATS": {
+    "id": "02:00:00:00:18:6a",
+    "name": "Ch. 157 (5 GHz, 40 MHz), -73 dBm",
+    "not_actionable": true
+   },
+   "WLAN": {
+    "id": "f00000000000000000000004",
+    "name": "ssid-2"
+   }
+  },
+  "target": "CLIENT",
+  "timestamp": 1787412523667
+ },
+ {
+  "id": "f00000000000000000000016",
+  "key": "CLIENT_ROAMED_2",
+  "message_raw": "{CLIENT} roamed from {DEVICE_FROM} to {DEVICE_TO}. Connection Info: {WIFI_STATS}. Roaming Decision: {PREVIOUS_SIGNAL_STRENGTH} dBm to {SIGNAL_STRENGTH} dBm.",
+  "parameters": {
+   "CHANNEL": {
+    "id": "02:00:00:00:18:6a",
+    "name": "44",
+    "not_actionable": true
+   },
+   "CHANNEL_WIDTH": {
+    "id": "02:00:00:00:18:6a",
+    "name": "80"
+   },
+   "CLIENT": {
+    "device_fingerprint_id": 1,
+    "fingerprint_source": 0,
+    "hostname": "client-2",
+    "id": "02:00:00:00:18:6a",
+    "ip": "192.168.1.22",
+    "name": "client 00:6a"
+   },
+   "CONSOLE_NAME": {
+    "id": "device-4",
+    "name": "device-4"
+   },
+   "DEVICE_FROM": {
+    "device_fingerprint_id": 3,
+    "fingerprint_source": 0,
+    "id": "02:00:00:00:01:e8",
+    "ip": "192.168.1.10",
+    "model": "model-17",
+    "model_name": "model-18",
+    "name": "device-1",
+    "version": "version-1"
+   },
+   "DEVICE_TO": {
+    "device_fingerprint_id": 4,
+    "fingerprint_source": 0,
+    "id": "02:00:00:00:07:93",
+    "ip": "192.168.1.15",
+    "model": "model-19",
+    "model_name": "model-14",
+    "name": "device-6",
+    "version": "version-1"
+   },
+   "PREVIOUS_CHANNEL": {
+    "id": "02:00:00:00:18:6a",
+    "name": "157",
+    "not_actionable": true
+   },
+   "PREVIOUS_CHANNEL_WIDTH": {
+    "id": "02:00:00:00:18:6a",
+    "name": "40"
+   },
+   "PREVIOUS_RADIO_BAND": {
+    "id": "02:00:00:00:18:6a",
+    "name": "na"
+   },
+   "PREVIOUS_SIGNAL_STRENGTH": {
+    "id": "02:00:00:00:18:6a",
+    "name": "-73",
+    "not_actionable": true
+   },
+   "RADIO_BAND": {
+    "id": "02:00:00:00:18:6a",
+    "name": "na"
+   },
+   "SIGNAL_STRENGTH": {
+    "id": "02:00:00:00:18:6a",
+    "name": "-77",
+    "not_actionable": true
+   },
+   "WIFI_STATS": {
+    "id": "02:00:00:00:18:6a",
+    "name": "Ch. 44 (5 GHz, 80 MHz), -77 dBm",
+    "not_actionable": true
+   },
+   "WLAN": {
+    "id": "f00000000000000000000004",
+    "name": "ssid-2"
+   }
+  },
+  "target": "CLIENT",
+  "timestamp": 1787412488242
+ },
+ {
+  "id": "f00000000000000000000017",
+  "key": "CLIENT_CONNECTED_WIRELESS_2",
+  "message_raw": "{CLIENT} connected to {WLAN} on {DEVICE}. Connection Info: {WIFI_STATS}. IP: {IP}",
+  "parameters": {
+   "AUTH_METHOD": {
+    "name": "wpapsk"
+   },
+   "CHANNEL": {
+    "name": "157"
+   },
+   "CHANNEL_WIDTH": {
+    "name": "40"
+   },
+   "CLIENT": {
+    "device_fingerprint_id": 1,
+    "fingerprint_source": 0,
+    "hostname": "client-2",
+    "id": "02:00:00:00:18:6a",
+    "ip": "192.168.1.22",
+    "name": "client 00:6a"
+   },
+   "CONSOLE_NAME": {
+    "id": "device-4",
+    "name": "device-4"
+   },
+   "DEVICE": {
+    "device_fingerprint_id": 3,
+    "fingerprint_source": 0,
+    "id": "02:00:00:00:01:e8",
+    "ip": "192.168.1.10",
+    "model": "model-17",
+    "model_name": "model-18",
+    "name": "device-1",
+    "version": "version-1"
+   },
+   "IP": {
+    "name": "192.168.1.22"
+   },
+   "NETWORK": {
+    "id": "f00000000000000000000002",
+    "name": "Default",
+    "network_purpose": "corporate",
+    "subnet": "192.168.1.0/24",
+    "vlan_id": 1
+   },
+   "RADIO_BAND": {
+    "name": "na"
+   },
+   "SIGNAL_STRENGTH": {
+    "name": "-73"
+   },
+   "WIFI_STATS": {
+    "name": "Ch. 157 (5 GHz, 40 MHz), -73 dBm"
+   },
+   "WLAN": {
+    "id": "f00000000000000000000004",
+    "name": "ssid-2"
+   }
+  },
+  "target": "CLIENT",
+  "timestamp": 1787412478542
+ },
+ {
+  "id": "f00000000000000000000018",
+  "key": "CLIENT_DISCONNECTED_WIRELESS_2",
+  "message_raw": "{CLIENT} disconnected from {WLAN}. Time Connected: {DURATION}. Data Used: {DATA_UP} (up) / {DATA_DOWN} (down). Last Connected To: {DEVICE} at {SIGNAL_STRENGTH} dBm.",
+  "parameters": {
+   "AVG_INTERFERENCE": {
+    "name": "4"
+   },
+   "AVG_UTILIZATION": {
+    "name": "5"
+   },
+   "CHANNEL": {
+    "name": "157"
+   },
+   "CHANNEL_WIDTH": {
+    "name": "40"
+   },
+   "CLIENT": {
+    "device_fingerprint_id": 1,
+    "fingerprint_source": 0,
+    "hostname": "client-2",
+    "id": "02:00:00:00:18:6a",
+    "ip": "192.168.1.22",
+    "name": "client 00:6a"
+   },
+   "CONSOLE_NAME": {
+    "id": "device-4",
+    "name": "device-4"
+   },
+   "DATA_DOWN": {
+    "id": "811592694",
+    "name": "774.00 MB",
+    "not_actionable": true
+   },
+   "DATA_UP": {
+    "id": "498436606",
+    "name": "475.35 MB",
+    "not_actionable": true
+   },
+   "DEVICE": {
+    "device_fingerprint_id": 3,
+    "fingerprint_source": 0,
+    "id": "02:00:00:00:01:e8",
+    "ip": "192.168.1.10",
+    "model": "model-17",
+    "model_name": "model-18",
+    "name": "device-1",
+    "version": "version-1"
+   },
+   "DURATION": {
+    "id": "328190",
+    "name": "3d 19h",
+    "not_actionable": true
+   },
+   "IP": {
+    "name": "192.168.1.22"
+   },
+   "NETWORK": {
+    "id": "f00000000000000000000002",
+    "name": "Default",
+    "network_purpose": "corporate",
+    "subnet": "192.168.1.0/24",
+    "vlan_id": 1
+   },
+   "RADIO_BAND": {
+    "name": "na"
+   },
+   "SIGNAL_STRENGTH": {
+    "name": "-86"
+   },
+   "WLAN": {
+    "id": "f00000000000000000000004",
+    "name": "ssid-2"
+   }
+  },
+  "target": "CLIENT",
+  "timestamp": 1787412460612
+ },
+ {
+  "id": "f00000000000000000000019",
+  "key": "CLIENT_CONNECTED_WIRELESS_2",
+  "message_raw": "{CLIENT} connected to {WLAN} on {DEVICE}. Connection Info: {WIFI_STATS}. IP: {IP}",
+  "parameters": {
+   "AUTH_METHOD": {
+    "name": "wpapsk"
+   },
+   "CHANNEL": {
+    "name": "40"
+   },
+   "CHANNEL_WIDTH": {
+    "name": "40"
+   },
+   "CLIENT": {
+    "device_fingerprint_id": 1,
+    "fingerprint_source": 0,
+    "hostname": "client-2",
+    "id": "02:00:00:00:18:6a",
+    "ip": "192.168.1.22",
+    "name": "client 00:6a"
+   },
+   "CONSOLE_NAME": {
+    "id": "device-4",
+    "name": "device-4"
+   },
+   "DEVICE": {
+    "device_fingerprint_id": 3,
+    "fingerprint_source": 0,
+    "id": "02:00:00:00:01:e8",
+    "ip": "192.168.1.10",
+    "model": "model-17",
+    "model_name": "model-18",
+    "name": "device-1",
+    "version": "version-1"
+   },
+   "IP": {
+    "name": "192.168.1.22"
+   },
+   "NETWORK": {
+    "id": "f00000000000000000000002",
+    "name": "Default",
+    "network_purpose": "corporate",
+    "subnet": "192.168.1.0/24",
+    "vlan_id": 1
+   },
+   "RADIO_BAND": {
+    "name": "na"
+   },
+   "SIGNAL_STRENGTH": {
+    "name": "-76"
+   },
+   "WIFI_STATS": {
+    "name": "Ch. 40 (5 GHz, 40 MHz), -76 dBm"
+   },
+   "WLAN": {
+    "id": "f00000000000000000000004",
+    "name": "ssid-2"
+   }
+  },
+  "target": "CLIENT",
+  "timestamp": 1787084274614
+ },
+ {
+  "id": "f0000000000000000000001a",
+  "key": "CLIENT_DISCONNECTED_WIRELESS_2",
+  "message_raw": "{CLIENT} disconnected from {WLAN}. Time Connected: {DURATION}. Data Used: {DATA_UP} (up) / {DATA_DOWN} (down). Last Connected To: {DEVICE} at {SIGNAL_STRENGTH} dBm.",
+  "parameters": {
+   "AVG_INTERFERENCE": {
+    "name": "25"
+   },
+   "AVG_UTILIZATION": {
+    "name": "32"
+   },
+   "CHANNEL": {
+    "name": "1"
+   },
+   "CHANNEL_WIDTH": {
+    "name": "20"
+   },
+   "CLIENT": {
+    "device_fingerprint_id": 1,
+    "fingerprint_source": 0,
+    "hostname": "client-2",
+    "id": "02:00:00:00:18:6a",
+    "ip": "192.168.1.22",
+    "name": "client 00:6a"
+   },
+   "CONSOLE_NAME": {
+    "id": "device-4",
+    "name": "device-4"
+   },
+   "DATA_DOWN": {
+    "id": "443897580",
+    "name": "423.33 MB",
+    "not_actionable": true
+   },
+   "DATA_UP": {
+    "id": "307504525",
+    "name": "293.26 MB",
+    "not_actionable": true
+   },
+   "DEVICE": {
+    "device_fingerprint_id": 3,
+    "fingerprint_source": 0,
+    "id": "02:00:00:00:01:e8",
+    "ip": "192.168.1.10",
+    "model": "model-17",
+    "model_name": "model-18",
+    "name": "device-1",
+    "version": "version-1"
+   },
+   "DURATION": {
+    "id": "312931",
+    "name": "3d 14h",
+    "not_actionable": true
+   },
+   "IP": {
+    "name": "192.168.1.22"
+   },
+   "NETWORK": {
+    "id": "f00000000000000000000002",
+    "name": "Default",
+    "network_purpose": "corporate",
+    "subnet": "192.168.1.0/24",
+    "vlan_id": 1
+   },
+   "RADIO_BAND": {
+    "name": "ng"
+   },
+   "SIGNAL_STRENGTH": {
+    "name": "-77"
+   },
+   "WLAN": {
+    "id": "f00000000000000000000004",
+    "name": "ssid-2"
+   }
+  },
+  "target": "CLIENT",
+  "timestamp": 1787084246533
+ },
+ {
+  "id": "f0000000000000000000001b",
+  "key": "CLIENT_ROAMED_2",
+  "message_raw": "{CLIENT} roamed from {DEVICE_FROM} to {DEVICE_TO}. Connection Info: {WIFI_STATS}. Roaming Decision: {PREVIOUS_SIGNAL_STRENGTH} dBm to {SIGNAL_STRENGTH} dBm.",
+  "parameters": {
+   "CHANNEL": {
+    "id": "02:00:00:00:18:6a",
+    "name": "1",
+    "not_actionable": true
+   },
+   "CHANNEL_WIDTH": {
+    "id": "02:00:00:00:18:6a",
+    "name": "20"
+   },
+   "CLIENT": {
+    "device_fingerprint_id": 1,
+    "fingerprint_source": 0,
+    "hostname": "client-2",
+    "id": "02:00:00:00:18:6a",
+    "ip": "192.168.1.22",
+    "name": "client 00:6a"
+   },
+   "CONSOLE_NAME": {
+    "id": "device-4",
+    "name": "device-4"
+   },
+   "DEVICE_FROM": {
+    "device_fingerprint_id": 4,
+    "fingerprint_source": 0,
+    "id": "02:00:00:00:07:93",
+    "ip": "192.168.1.15",
+    "model": "model-19",
+    "model_name": "model-14",
+    "name": "device-6",
+    "version": "version-1"
+   },
+   "DEVICE_TO": {
+    "device_fingerprint_id": 3,
+    "fingerprint_source": 0,
+    "id": "02:00:00:00:01:e8",
+    "ip": "192.168.1.10",
+    "model": "model-17",
+    "model_name": "model-18",
+    "name": "device-1",
+    "version": "version-1"
+   },
+   "PREVIOUS_CHANNEL": {
+    "id": "02:00:00:00:18:6a",
+    "name": "1",
+    "not_actionable": true
+   },
+   "PREVIOUS_CHANNEL_WIDTH": {
+    "id": "02:00:00:00:18:6a",
+    "name": "20"
+   },
+   "PREVIOUS_RADIO_BAND": {
+    "id": "02:00:00:00:18:6a",
+    "name": "ng"
+   },
+   "PREVIOUS_SIGNAL_STRENGTH": {
+    "id": "02:00:00:00:18:6a",
+    "name": "-64",
+    "not_actionable": true
+   },
+   "RADIO_BAND": {
+    "id": "02:00:00:00:18:6a",
+    "name": "ng"
+   },
+   "SIGNAL_STRENGTH": {
+    "id": "02:00:00:00:18:6a",
+    "name": "-66",
+    "not_actionable": true
+   },
+   "WIFI_STATS": {
+    "id": "02:00:00:00:18:6a",
+    "name": "Ch. 1 (2.4 GHz, 20 MHz), -66 dBm",
+    "not_actionable": true
+   },
+   "WLAN": {
+    "id": "f00000000000000000000004",
+    "name": "ssid-2"
+   }
+  },
+  "target": "CLIENT",
+  "timestamp": 1786860195980
+ },
+ {
+  "id": "f0000000000000000000001c",
+  "key": "CLIENT_CONNECTED_WIRELESS_2",
+  "message_raw": "{CLIENT} connected to {WLAN} on {DEVICE}. Connection Info: {WIFI_STATS}. IP: {IP}",
+  "parameters": {
+   "AUTH_METHOD": {
+    "name": "wpapsk"
+   },
+   "CHANNEL": {
+    "name": "1"
+   },
+   "CHANNEL_WIDTH": {
+    "name": "20"
+   },
+   "CLIENT": {
+    "device_fingerprint_id": 1,
+    "fingerprint_source": 0,
+    "hostname": "client-2",
+    "id": "02:00:00:00:18:6a",
+    "ip": "192.168.1.22",
+    "name": "client 00:6a"
+   },
+   "CONSOLE_NAME": {
+    "id": "device-4",
+    "name": "device-4"
+   },
+   "DEVICE": {
+    "device_fingerprint_id": 4,
+    "fingerprint_source": 0,
+    "id": "02:00:00:00:07:93",
+    "ip": "192.168.1.15",
+    "model": "model-19",
+    "model_name": "model-14",
+    "name": "device-6",
+    "version": "version-1"
+   },
+   "IP": {
+    "name": "192.168.1.22"
+   },
+   "NETWORK": {
+    "id": "f00000000000000000000002",
+    "name": "Default",
+    "network_purpose": "corporate",
+    "subnet": "192.168.1.0/24",
+    "vlan_id": 1
+   },
+   "RADIO_BAND": {
+    "name": "ng"
+   },
+   "SIGNAL_STRENGTH": {
+    "name": "-62"
+   },
+   "WIFI_STATS": {
+    "name": "Ch. 1 (2.4 GHz, 20 MHz), -62 dBm"
+   },
+   "WLAN": {
+    "id": "f00000000000000000000004",
+    "name": "ssid-2"
+   }
+  },
+  "target": "CLIENT",
+  "timestamp": 1786771309332
+ },
+ {
+  "id": "f0000000000000000000001d",
+  "key": "CLIENT_DISCONNECTED_WIRELESS_2",
+  "message_raw": "{CLIENT} disconnected from {WLAN}. Time Connected: {DURATION}. Data Used: {DATA_UP} (up) / {DATA_DOWN} (down). Last Connected To: {DEVICE} at {SIGNAL_STRENGTH} dBm.",
+  "parameters": {
+   "AVG_INTERFERENCE": {
+    "name": "5"
+   },
+   "AVG_UTILIZATION": {
+    "name": "34"
+   },
+   "CHANNEL": {
+    "name": "1"
+   },
+   "CHANNEL_WIDTH": {
+    "name": "20"
+   },
+   "CLIENT": {
+    "device_fingerprint_id": 1,
+    "fingerprint_source": 0,
+    "hostname": "client-2",
+    "id": "02:00:00:00:18:6a",
+    "ip": "192.168.1.22",
+    "name": "client 00:6a"
+   },
+   "CONSOLE_NAME": {
+    "id": "device-4",
+    "name": "device-4"
+   },
+   "DATA_DOWN": {
+    "id": "3497507431",
+    "name": "3.26 GB",
+    "not_actionable": true
+   },
+   "DATA_UP": {
+    "id": "2494046409",
+    "name": "2.32 GB",
+    "not_actionable": true
+   },
+   "DEVICE": {
+    "device_fingerprint_id": 4,
+    "fingerprint_source": 0,
+    "id": "02:00:00:00:07:93",
+    "ip": "192.168.1.15",
+    "model": "model-19",
+    "model_name": "model-14",
+    "name": "device-6",
+    "version": "version-1"
+   },
+   "DURATION": {
+    "id": "2543835",
+    "name": "29d 10h",
+    "not_actionable": true
+   },
+   "IP": {
+    "name": "192.168.1.23"
+   },
+   "NETWORK": {
+    "id": "f00000000000000000000002",
+    "name": "Default",
+    "network_purpose": "corporate",
+    "subnet": "192.168.1.0/24",
+    "vlan_id": 1
+   },
+   "RADIO_BAND": {
+    "name": "ng"
+   },
+   "SIGNAL_STRENGTH": {
+    "name": "-82"
+   },
+   "WLAN": {
+    "id": "f00000000000000000000004",
+    "name": "ssid-2"
+   }
+  },
+  "target": "CLIENT",
+  "timestamp": 1786761626343
+ },
+ {
+  "id": "f0000000000000000000001e",
+  "key": "CLIENT_ROAMED_2",
+  "message_raw": "{CLIENT} roamed from {DEVICE_FROM} to {DEVICE_TO}. Connection Info: {WIFI_STATS}. Roaming Decision: {PREVIOUS_SIGNAL_STRENGTH} dBm to {SIGNAL_STRENGTH} dBm.",
+  "parameters": {
+   "CHANNEL": {
+    "id": "02:00:00:00:18:6a",
+    "name": "1",
+    "not_actionable": true
+   },
+   "CHANNEL_WIDTH": {
+    "id": "02:00:00:00:18:6a",
+    "name": "20"
+   },
+   "CLIENT": {
+    "device_fingerprint_id": 1,
+    "fingerprint_source": 0,
+    "hostname": "client-2",
+    "id": "02:00:00:00:18:6a",
+    "ip": "192.168.1.22",
+    "name": "client 00:6a"
+   },
+   "CONSOLE_NAME": {
+    "id": "device-4",
+    "name": "device-4"
+   },
+   "DEVICE_FROM": {
+    "device_fingerprint_id": 3,
+    "fingerprint_source": 0,
+    "id": "02:00:00:00:01:e8",
+    "ip": "192.168.1.10",
+    "model": "model-17",
+    "model_name": "model-18",
+    "name": "device-1",
+    "version": "version-1"
+   },
+   "DEVICE_TO": {
+    "device_fingerprint_id": 4,
+    "fingerprint_source": 0,
+    "id": "02:00:00:00:07:93",
+    "ip": "192.168.1.15",
+    "model": "model-19",
+    "model_name": "model-14",
+    "name": "device-6",
+    "version": "version-1"
+   },
+   "PREVIOUS_CHANNEL": {
+    "id": "02:00:00:00:18:6a",
+    "name": "40",
+    "not_actionable": true
+   },
+   "PREVIOUS_CHANNEL_WIDTH": {
+    "id": "02:00:00:00:18:6a",
+    "name": "40"
+   },
+   "PREVIOUS_RADIO_BAND": {
+    "id": "02:00:00:00:18:6a",
+    "name": "na"
+   },
+   "PREVIOUS_SIGNAL_STRENGTH": {
+    "id": "02:00:00:00:18:6a",
+    "name": "-71",
+    "not_actionable": true
+   },
+   "RADIO_BAND": {
+    "id": "02:00:00:00:18:6a",
+    "name": "ng"
+   },
+   "SIGNAL_STRENGTH": {
+    "id": "02:00:00:00:18:6a",
+    "name": "-60",
+    "not_actionable": true
+   },
+   "WIFI_STATS": {
+    "id": "02:00:00:00:18:6a",
+    "name": "Ch. 1 (2.4 GHz, 20 MHz), -60 dBm",
+    "not_actionable": true
+   },
+   "WLAN": {
+    "id": "f00000000000000000000004",
+    "name": "ssid-2"
+   }
+  },
+  "target": "CLIENT",
+  "timestamp": 1786756763399
+ }
+]

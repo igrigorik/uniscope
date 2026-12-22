@@ -1,0 +1,98 @@
+[package]
+name = "uniscope"
+version = "1.0.0"
+edition = "2024"
+rust-version = "1.94"
+license = "MIT"
+readme = "README.md"
+repository = "https://github.com/igrigorik/uniscope"
+homepage = "https://github.com/igrigorik/uniscope"
+documentation = "https://docs.rs/uniscope"
+description = "A read-only flight recorder and differential-diagnosis CLI for UniFi WiFi. Observes, records, grades; never mutates."
+keywords = ["unifi", "wifi", "network", "diagnostics", "cli"]
+categories = ["command-line-utilities", "network-programming"]
+# An allow-list, so nothing reaches crates.io by default. The integration
+# tests stay in the repository: they need the fixture corpus, which is a
+# megabyte of captured controller JSON.
+include = [
+    "/src/**",
+    "/build.rs",
+    "/config/default.toml",
+    "/skills/uniscope/**",
+    "/docs/*.md",
+    "/docs/*.svg",
+    "/AGENTS.md",
+    "/README.md",
+    "/SECURITY.md",
+    "/LICENSE",
+]
+
+[package.metadata.binstall]
+pkg-url = "{ repo }/releases/download/v{ version }/{ name }-v{ version }-{ target }.tar.gz"
+bin-dir = "{ name }-v{ version }-{ target }/{ bin }{ binary-ext }"
+pkg-fmt = "tgz"
+
+[package.metadata.binstall.overrides.x86_64-pc-windows-msvc]
+pkg-url = "{ repo }/releases/download/v{ version }/{ name }-v{ version }-{ target }.zip"
+pkg-fmt = "zip"
+
+[dependencies]
+# The HTTP client, confined to `src/transport.rs`. Synchronous HTTP/1.1 with
+# rustls (aws-lc-rs) and the OS trust store (`rustls-platform-verifier`); no
+# async runtime, HTTP/2, compression decoding, or OpenSSL in the tree.
+ureq = { version = "3.6", default-features = false, features = [
+    "rustls-no-provider",
+    "platform-verifier",
+] }
+rustls = { version = "0.23", default-features = false, features = [
+    "aws_lc_rs",
+    "std",
+    "tls12",
+] }
+http = { version = "1", default-features = false, features = ["std"] }
+
+# preserve_order is load-bearing, not cosmetic: snapshots store controller
+# responses verbatim, and "verbatim" includes key order surviving a round-trip.
+serde_json = { version = "1", features = ["preserve_order"] }
+
+# Plain-text CLI: disable `color` (7 ANSI crates) while keeping help, usage,
+# error context, and typo suggestions.
+clap = { version = "4", default-features = false, features = [
+    "std",
+    "derive",
+    "env",
+    "help",
+    "usage",
+    "error-context",
+    "suggestions",
+] }
+
+# The ruleset and its overlay. TOML because the file exists to be annotated —
+# every entry wants a "why" — and JSON cannot carry comments. Parse-only: the
+# binary never serializes TOML, so `display` is disabled and `toml_writer` is
+# not compiled into any target.
+toml = { version = "1.2", default-features = false, features = ["std", "parse", "serde"] }
+
+# The append-only store: serde derives the artifact schema, sha2 is the
+# content-address primitive (integrity and drift hashes), zstd compresses
+# snapshots and closed monthly event archives. `default-features = false` drops
+# legacy v0.1–v0.7 decoders, dictionary training (`zdict_builder`), and `arrays`
+# while preserving descriptive zstd error strings (unlike `thin`, which strips them).
+serde = { version = "1", features = ["derive"] }
+sha2 = "0.10"
+zstd = { version = "0.13.6", default-features = false }
+
+[profile.release]
+# Optimize the shipped CLI for compact, fast static binaries: full LTO + single
+# CGU drops unused crypto/codec code, `opt-level = "s"` keeps 98% of `opt=3`
+# throughput on large snapshot corpora while staying ~1.7 MiB smaller than
+# `opt=3` (Measured on 1,578 real snapshots: 3.90 MiB / 7.2s vs 5.63 MiB / 7.1s
+# for `opt=3` and 3.14 MiB / 10.4s for `opt="z"`), `panic = "abort"` removes ~1 MiB
+# of unwind tables (OS releases file locks on exit; writes use atomic
+# temp+rename), and `strip = true` drops the ~2 MiB symbol table. Test binaries
+# ignore `panic = "abort"` and keep unwind semantics automatically.
+opt-level = "s"
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true

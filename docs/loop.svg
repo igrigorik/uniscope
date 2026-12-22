@@ -1,0 +1,139 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 860 326" width="860" height="326" role="img" aria-label="The closed feedback loop: collect observes, check and diff diagnose, your agent pre-commits one prediction, one external change is applied, and grade scores reality.">
+  <defs>
+    <style>
+      :root {
+        --bg: #f6f6fb;
+        --card: #ffffff;
+        --ink: #120937;
+        --ink-2: #3f3768;
+        --muted: #6e688b;
+        --rule: #e2e0ee;
+        --rule-2: #cbc8df;
+        --ok: #0a7848;      --ok-bg: #e3f6eb;      --ok-line: #8fd2ae;      --ok-hi: #12b870;
+        --warn: #945500;    --warn-bg: #fff3d4;    --warn-line: #e5be55;    --warn-hi: #e59400;
+        --indet: #5639cf;   --indet-bg: #ede9fd;   --indet-line: #b9adf0;   --indet-hi: #7654f0;
+        --snap: #1463a4;    --snap-bg: #e1f0fc;    --snap-line: #9bc5e8;    --snap-hi: #2088e2;
+        --sans: -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif;
+        --mono: ui-monospace, SFMono-Regular, "SF Mono", Menlo, Consolas, monospace;
+      }
+
+      svg { font-family: var(--sans); font-variant-numeric: tabular-nums; }
+      .frame { fill: var(--bg); stroke: var(--rule); stroke-width: 1.5; }
+      .foot-bg { fill: var(--card); }
+      .foot-line { stroke: var(--rule); stroke-width: 1; }
+
+      .step { fill: var(--card); stroke: var(--rule-2); stroke-width: 1.3; }
+      .step-snap { fill: var(--snap-bg); stroke: var(--snap-line); stroke-width: 1.35; }
+      .step-warn { fill: var(--warn-bg); stroke: var(--warn-line); stroke-width: 1.35; }
+      .step-ok { fill: var(--ok-bg); stroke: var(--ok-line); stroke-width: 1.4; }
+      .step-ext { fill: var(--bg); stroke: var(--ink-2); stroke-width: 1.35; stroke-dasharray: 4 3; }
+
+      .lbl-b { font-size: 12.5px; font-weight: 660; fill: var(--ink); }
+      .lbl-s { font-family: var(--mono); font-size: 10px; fill: var(--muted); }
+      .badge { font-family: var(--mono); font-size: 9.8px; font-weight: 700; letter-spacing: 0.04em; }
+      .c-ok { fill: var(--ok); }
+      .c-warn { fill: var(--warn); }
+      .c-indet { fill: var(--indet); }
+      .c-snap { fill: var(--snap); }
+
+      .rail { fill: none; stroke: var(--rule-2); stroke-width: 1.8; }
+      .ah { fill: var(--rule-2); }
+
+      @keyframes orbit {
+        from { stroke-dashoffset: 116; }
+        to   { stroke-dashoffset: 0; }
+      }
+      .loop-beam {
+        fill: none; stroke: var(--indet-hi); stroke-width: 3.2; stroke-linecap: round;
+        stroke-dasharray: 14 102; animation: orbit 3.0s linear infinite;
+      }
+      .ret-beam {
+        fill: none; stroke: var(--ok-hi); stroke-width: 3.2; stroke-linecap: round;
+        stroke-dasharray: 16 100; animation: orbit 3.0s -1.5s linear infinite;
+      }
+
+      @keyframes c1 { 0%, 29% { opacity: 1; } 33%, 96% { opacity: 0; } 100% { opacity: 1; } }
+      @keyframes c2 { 0%, 31% { opacity: 0; } 35%, 62% { opacity: 1; } 66%, 100% { opacity: 0; } }
+      @keyframes c3 { 0%, 64% { opacity: 0; } 68%, 95% { opacity: 1; } 99%, 100% { opacity: 0; } }
+      .cap { font-size: 13.5px; font-weight: 540; fill: var(--ink); }
+      .cap-num { font-family: var(--mono); font-size: 11.5px; fill: var(--muted); }
+      .cap-1 { animation: c1 9.6s infinite; }
+      .cap-2 { animation: c2 9.6s infinite; }
+      .cap-3 { animation: c3 9.6s infinite; }
+
+      @media (prefers-reduced-motion: reduce) {
+        .loop-beam, .ret-beam { display: none; }
+        .cap-1 { animation: none; opacity: 1; }
+        .cap-2, .cap-3 { display: none; }
+      }
+    </style>
+
+    <path id="fwd-rail" pathLength="100" d="M 96 104 H 764" />
+    <path id="back-rail" pathLength="100" d="M 764 140 V 214 Q 764 232 746 232 H 114 Q 96 232 96 214 V 144" />
+  </defs>
+
+  <rect class="frame" x="1" y="1" width="858" height="324" rx="12" />
+
+  <use href="#fwd-rail" class="rail" />
+  <use href="#back-rail" class="rail" />
+  <!-- Directional arrowheads between steps & return into 1 · OBSERVE -->
+  <polygon points="188,104 181,100 181,108" class="ah" />
+  <polygon points="364,104 357,100 357,108" class="ah" />
+  <polygon points="542,104 535,100 535,108" class="ah" />
+  <polygon points="698,104 691,100 691,108" class="ah" />
+  <polygon points="96,142 92,150 100,150" class="ah" />
+
+  <use href="#fwd-rail" class="loop-beam" />
+  <use href="#back-rail" class="ret-beam" />
+
+  <!-- 5 Steps Across the Top -->
+  <g transform="translate(22, 68)">
+    <rect class="step-snap" width="144" height="72" rx="9" />
+    <text class="badge c-snap" x="12" y="20">1 · OBSERVE</text>
+    <text class="lbl-b" x="12" y="40">collect &amp; inspect</text>
+    <text class="lbl-s" x="12" y="57">snapshots + events</text>
+  </g>
+
+  <g transform="translate(190, 68)">
+    <rect class="step" width="152" height="72" rx="9" />
+    <text class="badge c-snap" x="12" y="20">2 · DIAGNOSE</text>
+    <text class="lbl-b" x="12" y="40">check · diff · series</text>
+    <text class="lbl-s" x="12" y="57">facts + falsifiers</text>
+  </g>
+
+  <g transform="translate(366, 68)">
+    <rect class="step-warn" width="154" height="72" rx="9" />
+    <text class="badge c-warn" x="12" y="20">3 · PRE-COMMIT</text>
+    <text class="lbl-b" x="12" y="40">predict (+ control)</text>
+    <text class="lbl-s" x="12" y="57">target &amp; deadline</text>
+  </g>
+
+  <g transform="translate(544, 68)">
+    <rect class="step-ext" width="132" height="72" rx="9" />
+    <text class="badge" fill="var(--ink-2)" x="12" y="20">4 · CHANGE</text>
+    <text class="lbl-b" x="12" y="40">One experiment</text>
+    <text class="lbl-s" x="12" y="57">Human UI · MCP</text>
+  </g>
+
+  <g transform="translate(700, 68)">
+    <rect class="step-ok" width="138" height="72" rx="9" />
+    <text class="badge c-ok" x="12" y="20">5 · GRADE</text>
+    <text class="lbl-b" x="12" y="40">uniscope grade</text>
+    <text class="lbl-s" x="12" y="57">keep or revert</text>
+  </g>
+
+  <!-- Return Feedback Pill on Bottom Loop -->
+  <g transform="translate(292, 206)">
+    <rect class="step" width="276" height="50" rx="9" />
+    <text class="badge c-ok" x="138" y="20" text-anchor="middle">NEXT CYCLE</text>
+    <text class="lbl-s" x="138" y="37" text-anchor="middle">confirmed fixes become the new baseline</text>
+  </g>
+
+  <!-- Bottom Story Bar -->
+  <path d="M 1.5 274 H 858.5 V 311 A 11 11 0 0 1 847.5 324.5 H 12.5 A 11 11 0 0 1 1.5 311 Z" class="foot-bg" />
+  <line x1="1" y1="274" x2="859" y2="274" class="foot-line" />
+
+  <text class="cap cap-1" x="24" y="303"><tspan class="cap-num">01 / 03  </tspan>uniscope handles steps 1–3 and 5 read-only; step 4 happens in your console or config tool.</text>
+  <text class="cap cap-2" x="24" y="303"><tspan class="cap-num">02 / 03  </tspan>Your agent uses SKILL.md to separate competing causes and commit one falsifiable change at a time.</text>
+  <text class="cap cap-3" x="24" y="303"><tspan class="cap-num">03 / 03  </tspan>Confirmed improvements roll into the baseline; refuted edits get reverted cleanly instead of stacking.</text>
+</svg>

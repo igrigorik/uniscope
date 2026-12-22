@@ -1,0 +1,708 @@
+[
+ {
+  "id": "00000000-0000-4000-8000-000000000001",
+  "mac": "02:00:00:00:01:e8",
+  "ip": "192.168.1.10",
+  "wan_ipv6": "fd00::1",
+  "name": "device-1",
+  "model": "model-1",
+  "device_type": "AccessPoint",
+  "state": "Online",
+  "firmware_version": "version-1",
+  "firmware_updatable": false,
+  "adopted_at": null,
+  "provisioned_at": null,
+  "last_seen": null,
+  "serial": null,
+  "supported": true,
+  "ports": [
+   {
+    "index": 1,
+    "name": "PoE Out + Data",
+    "state": "Down",
+    "speed_mbps": 0,
+    "max_speed_mbps": null,
+    "connector": "Rj45",
+    "poe": {
+     "standard": "802.3af",
+     "enabled": false,
+     "state": "Down"
+    }
+   },
+   {
+    "index": 2,
+    "name": "Data",
+    "state": "Up",
+    "speed_mbps": 10,
+    "max_speed_mbps": null,
+    "connector": "Rj45",
+    "poe": null
+   },
+   {
+    "index": 3,
+    "name": "Data",
+    "state": "Up",
+    "speed_mbps": 1000,
+    "max_speed_mbps": null,
+    "connector": "Rj45",
+    "poe": null
+   },
+   {
+    "index": 4,
+    "name": "Data",
+    "state": "Down",
+    "speed_mbps": 0,
+    "max_speed_mbps": null,
+    "connector": "Rj45",
+    "poe": null
+   },
+   {
+    "index": 5,
+    "name": "Data",
+    "state": "Up",
+    "speed_mbps": 1000,
+    "max_speed_mbps": null,
+    "connector": "Rj45",
+    "poe": null
+   }
+  ],
+  "radios": [
+   {
+    "frequency_ghz": 2.4,
+    "channel": 1,
+    "channel_width_mhz": null,
+    "wlan_standard": null,
+    "tx_retries_pct": null,
+    "channel_utilization_pct": 15.0
+   },
+   {
+    "frequency_ghz": 5.0,
+    "channel": 157,
+    "channel_width_mhz": null,
+    "wlan_standard": null,
+    "tx_retries_pct": null,
+    "channel_utilization_pct": 10.0
+   }
+  ],
+  "uplink_device_id": null,
+  "uplink_device_mac": "02:00:00:00:02:45",
+  "uplink_port_idx": 6,
+  "has_switching": true,
+  "has_access_point": true,
+  "stats": {
+   "uptime_secs": 7130468,
+   "cpu_utilization_pct": 14.5,
+   "memory_utilization_pct": 29.5,
+   "load_average_1m": 2.12,
+   "load_average_5m": 2.15,
+   "load_average_15m": 2.11,
+   "uplink_bandwidth": {
+    "tx_bytes_per_sec": 75776,
+    "rx_bytes_per_sec": 493240
+   },
+   "last_heartbeat": "2026-08-23T15:21:54Z",
+   "next_heartbeat": "2026-08-23T15:22:29Z"
+  },
+  "client_count": 18,
+  "origin": null
+ },
+ {
+  "id": "00000000-0000-4000-8000-000000000002",
+  "mac": "02:00:00:00:02:45",
+  "ip": "192.168.1.11",
+  "wan_ipv6": "fd00::2",
+  "name": "device-2",
+  "model": "model-2",
+  "device_type": "Switch",
+  "state": "Online",
+  "firmware_version": "version-2",
+  "firmware_updatable": false,
+  "adopted_at": null,
+  "provisioned_at": null,
+  "last_seen": null,
+  "serial": null,
+  "supported": true,
+  "ports": [
+   {
+    "index": 1,
+    "name": "Port 1",
+    "state": "Up",
+    "speed_mbps": 1000,
+    "max_speed_mbps": null,
+    "connector": "Rj45",
+    "poe": {
+     "standard": "802.3bt",
+     "enabled": false,
+     "state": "Down"
+    }
+   },
+   {
+    "index": 2,
+    "name": "Port 2",
+    "state": "Down",
+    "speed_mbps": 0,
+    "max_speed_mbps": null,
+    "connector": "Rj45",
+    "poe": {
+     "standard": "802.3bt",
+     "enabled": false,
+     "state": "Down"
+    }
+   },
+   {
+    "index": 3,
+    "name": "Port 3",
+    "state": "Down",
+    "speed_mbps": 0,
+    "max_speed_mbps": null,
+    "connector": "Rj45",
+    "poe": {
+     "standard": "802.3bt",
+     "enabled": false,
+     "state": "Down"
+    }
+   },
+   {
+    "index": 4,
+    "name": "Port 4",
+    "state": "Up",
+    "speed_mbps": 1000,
+    "max_speed_mbps": null,
+    "connector": "Rj45",
+    "poe": {
+     "standard": "802.3bt",
+     "enabled": true,
+     "state": "Up"
+    }
+   },
+   {
+    "index": 5,
+    "name": "Port 5",
+    "state": "Up",
+    "speed_mbps": 1000,
+    "max_speed_mbps": null,
+    "connector": "Rj45",
+    "poe": {
+     "standard": "802.3bt",
+     "enabled": true,
+     "state": "Up"
+    }
+   },
+   {
+    "index": 6,
+    "name": "Port 6",
+    "state": "Up",
+    "speed_mbps": 1000,
+    "max_speed_mbps": null,
+    "connector": "Rj45",
+    "poe": {
+     "standard": "802.3bt",
+     "enabled": true,
+     "state": "Up"
+    }
+   },
+   {
+    "index": 7,
+    "name": "Port 7",
+    "state": "Up",
+    "speed_mbps": 1000,
+    "max_speed_mbps": null,
+    "connector": "Rj45",
+    "poe": {
+     "standard": "802.3bt",
+     "enabled": false,
+     "state": "Down"
+    }
+   },
+   {
+    "index": 8,
+    "name": "Port 8",
+    "state": "Down",
+    "speed_mbps": 0,
+    "max_speed_mbps": null,
+    "connector": "Rj45",
+    "poe": {
+     "standard": "802.3bt",
+     "enabled": false,
+     "state": "Down"
+    }
+   },
+   {
+    "index": 9,
+    "name": "SFP 1",
+    "state": "Down",
+    "speed_mbps": 0,
+    "max_speed_mbps": null,
+    "connector": "Sfp",
+    "poe": null
+   },
+   {
+    "index": 10,
+    "name": "SFP 2",
+    "state": "Down",
+    "speed_mbps": 0,
+    "max_speed_mbps": null,
+    "connector": "Sfp",
+    "poe": null
+   }
+  ],
+  "radios": [],
+  "uplink_device_id": null,
+  "uplink_device_mac": "02:00:00:00:03:c2",
+  "uplink_port_idx": 1,
+  "has_switching": true,
+  "has_access_point": false,
+  "stats": {
+   "uptime_secs": 7130546,
+   "cpu_utilization_pct": 57.1,
+   "memory_utilization_pct": 45.8,
+   "load_average_1m": 1.47,
+   "load_average_5m": 1.58,
+   "load_average_15m": 1.64,
+   "uplink_bandwidth": {
+    "tx_bytes_per_sec": 4582888,
+    "rx_bytes_per_sec": 1664344
+   },
+   "last_heartbeat": "2026-08-23T15:21:42Z",
+   "next_heartbeat": "2026-08-23T15:22:21Z"
+  },
+  "client_count": 1,
+  "origin": null
+ },
+ {
+  "id": "00000000-0000-4000-8000-000000000003",
+  "mac": "02:00:00:00:04:a2",
+  "ip": "192.168.1.12",
+  "wan_ipv6": "fd00::3",
+  "name": "device-3",
+  "model": "model-3",
+  "device_type": "AccessPoint",
+  "state": "Online",
+  "firmware_version": "version-1",
+  "firmware_updatable": false,
+  "adopted_at": null,
+  "provisioned_at": null,
+  "last_seen": null,
+  "serial": null,
+  "supported": true,
+  "ports": [],
+  "radios": [
+   {
+    "frequency_ghz": 2.4,
+    "channel": 11,
+    "channel_width_mhz": null,
+    "wlan_standard": null,
+    "tx_retries_pct": null,
+    "channel_utilization_pct": 45.0
+   },
+   {
+    "frequency_ghz": 5.0,
+    "channel": 149,
+    "channel_width_mhz": null,
+    "wlan_standard": null,
+    "tx_retries_pct": null,
+    "channel_utilization_pct": 9.0
+   }
+  ],
+  "uplink_device_id": null,
+  "uplink_device_mac": "02:00:00:00:02:45",
+  "uplink_port_idx": 4,
+  "has_switching": false,
+  "has_access_point": true,
+  "stats": {
+   "uptime_secs": 7130454,
+   "cpu_utilization_pct": 10.1,
+   "memory_utilization_pct": 67.6,
+   "load_average_1m": 1.08,
+   "load_average_5m": 1.1,
+   "load_average_15m": 1.09,
+   "uplink_bandwidth": {
+    "tx_bytes_per_sec": 348440,
+    "rx_bytes_per_sec": 26736
+   },
+   "last_heartbeat": "2026-08-23T15:21:53Z",
+   "next_heartbeat": "2026-08-23T15:22:32Z"
+  },
+  "client_count": 15,
+  "origin": null
+ },
+ {
+  "id": "00000000-0000-4000-8000-000000000004",
+  "mac": "02:00:00:00:03:c2",
+  "ip": "198.51.100.1",
+  "wan_ipv6": "fe80::1",
+  "name": "device-4",
+  "model": "model-4",
+  "device_type": "Gateway",
+  "state": "Online",
+  "firmware_version": "version-3",
+  "firmware_updatable": false,
+  "adopted_at": null,
+  "provisioned_at": null,
+  "last_seen": null,
+  "serial": null,
+  "supported": true,
+  "ports": [
+   {
+    "index": 1,
+    "name": "Port 1",
+    "state": "Up",
+    "speed_mbps": 1000,
+    "max_speed_mbps": null,
+    "connector": "Rj45",
+    "poe": null
+   },
+   {
+    "index": 2,
+    "name": "Port 2",
+    "state": "Down",
+    "speed_mbps": 10,
+    "max_speed_mbps": null,
+    "connector": "Rj45",
+    "poe": null
+   },
+   {
+    "index": 3,
+    "name": "Port 3",
+    "state": "Down",
+    "speed_mbps": 10,
+    "max_speed_mbps": null,
+    "connector": "Rj45",
+    "poe": null
+   },
+   {
+    "index": 4,
+    "name": "Port 4",
+    "state": "Down",
+    "speed_mbps": 10,
+    "max_speed_mbps": null,
+    "connector": "Rj45",
+    "poe": null
+   },
+   {
+    "index": 5,
+    "name": "Port 5",
+    "state": "Up",
+    "speed_mbps": 1000,
+    "max_speed_mbps": null,
+    "connector": null,
+    "poe": null
+   }
+  ],
+  "radios": [],
+  "uplink_device_id": null,
+  "uplink_device_mac": null,
+  "uplink_port_idx": null,
+  "has_switching": true,
+  "has_access_point": false,
+  "stats": {
+   "uptime_secs": 5634980,
+   "cpu_utilization_pct": 10.1,
+   "memory_utilization_pct": 68.3,
+   "load_average_1m": 2.58,
+   "load_average_5m": 1.96,
+   "load_average_15m": 1.86,
+   "uplink_bandwidth": {
+    "tx_bytes_per_sec": 24187216,
+    "rx_bytes_per_sec": 1161824
+   },
+   "last_heartbeat": "2026-08-23T15:21:54Z",
+   "next_heartbeat": "2026-08-23T15:21:55Z"
+  },
+  "client_count": 71,
+  "origin": null
+ },
+ {
+  "id": "00000000-0000-4000-8000-000000000005",
+  "mac": "02:00:00:00:05:3e",
+  "ip": "192.168.1.13",
+  "wan_ipv6": "fd00::4",
+  "name": "device-5",
+  "model": "model-5",
+  "device_type": "Switch",
+  "state": "Online",
+  "firmware_version": "version-2",
+  "firmware_updatable": false,
+  "adopted_at": null,
+  "provisioned_at": null,
+  "last_seen": null,
+  "serial": null,
+  "supported": true,
+  "ports": [
+   {
+    "index": 1,
+    "name": "Port 1",
+    "state": "Up",
+    "speed_mbps": 1000,
+    "max_speed_mbps": null,
+    "connector": "Rj45",
+    "poe": null
+   },
+   {
+    "index": 2,
+    "name": "Port 2",
+    "state": "Up",
+    "speed_mbps": 100,
+    "max_speed_mbps": null,
+    "connector": "Rj45",
+    "poe": null
+   },
+   {
+    "index": 3,
+    "name": "Port 3",
+    "state": "Up",
+    "speed_mbps": 1000,
+    "max_speed_mbps": null,
+    "connector": "Rj45",
+    "poe": null
+   },
+   {
+    "index": 4,
+    "name": "Port 4",
+    "state": "Up",
+    "speed_mbps": 1000,
+    "max_speed_mbps": null,
+    "connector": "Rj45",
+    "poe": null
+   },
+   {
+    "index": 5,
+    "name": "Port 5",
+    "state": "Down",
+    "speed_mbps": 0,
+    "max_speed_mbps": null,
+    "connector": "Rj45",
+    "poe": {
+     "standard": "802.3af",
+     "enabled": false,
+     "state": "Down"
+    }
+   },
+   {
+    "index": 6,
+    "name": "Port 6",
+    "state": "Down",
+    "speed_mbps": 0,
+    "max_speed_mbps": null,
+    "connector": "Rj45",
+    "poe": {
+     "standard": "802.3af",
+     "enabled": false,
+     "state": "Down"
+    }
+   },
+   {
+    "index": 7,
+    "name": "Port 7",
+    "state": "Down",
+    "speed_mbps": 0,
+    "max_speed_mbps": null,
+    "connector": "Rj45",
+    "poe": {
+     "standard": "802.3af",
+     "enabled": false,
+     "state": "Down"
+    }
+   },
+   {
+    "index": 8,
+    "name": "Port 8",
+    "state": "Up",
+    "speed_mbps": 1000,
+    "max_speed_mbps": null,
+    "connector": "Rj45",
+    "poe": {
+     "standard": "802.3af",
+     "enabled": false,
+     "state": "Down"
+    }
+   }
+  ],
+  "radios": [],
+  "uplink_device_id": null,
+  "uplink_device_mac": "02:00:00:00:01:e8",
+  "uplink_port_idx": 3,
+  "has_switching": true,
+  "has_access_point": false,
+  "stats": {
+   "uptime_secs": 3359410,
+   "cpu_utilization_pct": 56.6,
+   "memory_utilization_pct": 45.7,
+   "load_average_1m": 1.37,
+   "load_average_5m": 1.54,
+   "load_average_15m": 1.62,
+   "uplink_bandwidth": {
+    "tx_bytes_per_sec": 17864,
+    "rx_bytes_per_sec": 163816
+   },
+   "last_heartbeat": "2026-08-23T15:21:30Z",
+   "next_heartbeat": "2026-08-23T15:22:08Z"
+  },
+  "client_count": 4,
+  "origin": null
+ },
+ {
+  "id": "00000000-0000-4000-8000-000000000006",
+  "mac": "02:00:00:00:06:e9",
+  "ip": "192.168.1.14",
+  "wan_ipv6": "fd00::5",
+  "name": "device-1",
+  "model": "model-1",
+  "device_type": "AccessPoint",
+  "state": "Online",
+  "firmware_version": "version-1",
+  "firmware_updatable": false,
+  "adopted_at": null,
+  "provisioned_at": null,
+  "last_seen": null,
+  "serial": null,
+  "supported": true,
+  "ports": [
+   {
+    "index": 1,
+    "name": "PoE Out + Data",
+    "state": "Down",
+    "speed_mbps": 0,
+    "max_speed_mbps": null,
+    "connector": "Rj45",
+    "poe": {
+     "standard": "802.3af",
+     "enabled": false,
+     "state": "Down"
+    }
+   },
+   {
+    "index": 2,
+    "name": "Data",
+    "state": "Down",
+    "speed_mbps": 0,
+    "max_speed_mbps": null,
+    "connector": "Rj45",
+    "poe": null
+   },
+   {
+    "index": 3,
+    "name": "Data",
+    "state": "Down",
+    "speed_mbps": 0,
+    "max_speed_mbps": null,
+    "connector": "Rj45",
+    "poe": null
+   },
+   {
+    "index": 4,
+    "name": "Data",
+    "state": "Down",
+    "speed_mbps": 0,
+    "max_speed_mbps": null,
+    "connector": "Rj45",
+    "poe": null
+   },
+   {
+    "index": 5,
+    "name": "Data",
+    "state": "Up",
+    "speed_mbps": 1000,
+    "max_speed_mbps": null,
+    "connector": "Rj45",
+    "poe": null
+   }
+  ],
+  "radios": [
+   {
+    "frequency_ghz": 2.4,
+    "channel": 11,
+    "channel_width_mhz": null,
+    "wlan_standard": null,
+    "tx_retries_pct": null,
+    "channel_utilization_pct": 14.0
+   },
+   {
+    "frequency_ghz": 5.0,
+    "channel": 44,
+    "channel_width_mhz": null,
+    "wlan_standard": null,
+    "tx_retries_pct": null,
+    "channel_utilization_pct": 13.0
+   }
+  ],
+  "uplink_device_id": null,
+  "uplink_device_mac": "02:00:00:00:02:45",
+  "uplink_port_idx": 5,
+  "has_switching": true,
+  "has_access_point": true,
+  "stats": {
+   "uptime_secs": 7130487,
+   "cpu_utilization_pct": 11.9,
+   "memory_utilization_pct": 29.7,
+   "load_average_1m": 3.08,
+   "load_average_5m": 3.08,
+   "load_average_15m": 3.08,
+   "uplink_bandwidth": {
+    "tx_bytes_per_sec": 4157488,
+    "rx_bytes_per_sec": 1143336
+   },
+   "last_heartbeat": "2026-08-23T15:21:49Z",
+   "next_heartbeat": "2026-08-23T15:22:28Z"
+  },
+  "client_count": 21,
+  "origin": null
+ },
+ {
+  "id": "00000000-0000-4000-8000-000000000007",
+  "mac": "02:00:00:00:07:93",
+  "ip": "192.168.1.15",
+  "wan_ipv6": "fd00::6",
+  "name": "device-6",
+  "model": "model-6",
+  "device_type": "AccessPoint",
+  "state": "Online",
+  "firmware_version": "version-1",
+  "firmware_updatable": false,
+  "adopted_at": null,
+  "provisioned_at": null,
+  "last_seen": null,
+  "serial": null,
+  "supported": true,
+  "ports": [],
+  "radios": [
+   {
+    "frequency_ghz": 2.4,
+    "channel": 6,
+    "channel_width_mhz": null,
+    "wlan_standard": null,
+    "tx_retries_pct": null,
+    "channel_utilization_pct": 24.0
+   },
+   {
+    "frequency_ghz": 5.0,
+    "channel": null,
+    "channel_width_mhz": null,
+    "wlan_standard": null,
+    "tx_retries_pct": null,
+    "channel_utilization_pct": 7.0
+   }
+  ],
+  "uplink_device_id": null,
+  "uplink_device_mac": "02:00:00:00:06:e9",
+  "uplink_port_idx": null,
+  "has_switching": false,
+  "has_access_point": true,
+  "stats": {
+   "uptime_secs": 1686116,
+   "cpu_utilization_pct": 7.4,
+   "memory_utilization_pct": 44.7,
+   "load_average_1m": 0.1,
+   "load_average_5m": 0.05,
+   "load_average_15m": 0.01,
+   "uplink_bandwidth": {
+    "tx_bytes_per_sec": 392,
+    "rx_bytes_per_sec": 224
+   },
+   "last_heartbeat": "2026-08-23T15:21:33Z",
+   "next_heartbeat": "2026-08-23T15:22:09Z"
+  },
+  "client_count": 12,
+  "origin": null
+ }
+]

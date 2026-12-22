@@ -1,0 +1,461 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  gate:
+    name: Gate
+    runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.version.outputs.tag }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Install Rust toolchain (1.94.0)
+        uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master as of 2026-12-04
+        with:
+          toolchain: "1.94.0"
+          components: rustfmt, clippy
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+
+      # crates.io publishes the version in Cargo.toml, whatever the tag says,
+      # and a published version cannot be replaced. Refuse a tag push that does
+      # not name that version before anything is built or uploaded. On manual
+      # workflow_dispatch rehearsals, derive `v<crate>` directly.
+      - name: Check that the tag matches the crate and skill versions
+        id: version
+        run: |
+          set -euo pipefail
+          crate="$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -n 1)"
+          skill="$(sed -n 's/^  version: "\(.*\)"$/\1/p' skills/uniscope/SKILL.md | head -n 1)"
+          if [ -z "${crate}" ] || [ -z "${skill}" ]; then
+            echo "::error::could not read a version from Cargo.toml (${crate:-none}) or SKILL.md (${skill:-none})"
+            exit 1
+          fi
+          if [ "${skill}" != "${crate}" ]; then
+            echo "::error::crate ${crate} and skill ${skill} do not agree"
+            exit 1
+          fi
+          if [ "${GITHUB_EVENT_NAME}" = "push" ] && [ "${GITHUB_REF_NAME}" != "v${crate}" ]; then
+            echo "::error::tag ${GITHUB_REF_NAME}, crate ${crate} and skill ${skill} do not agree"
+            exit 1
+          fi
+          echo "tag=v${crate}" >> "${GITHUB_OUTPUT}"
+
+      - name: Run gate
+        run: ./tools/gate.sh
+
+      - name: Dry-run crate publish preflight
+        run: cargo publish --dry-run --locked
+
+  build:
+    name: Build (${{ matrix.target }})
+    needs: gate
+    runs-on: ${{ matrix.os }}
+    env:
+      RELEASE_TAG: ${{ needs.gate.outputs.tag }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: x86_64-unknown-linux-musl
+            os: ubuntu-latest
+            archive: tgz
+            musl: true
+          - target: aarch64-unknown-linux-musl
+            os: ubuntu-24.04-arm
+            archive: tgz
+            musl: true
+          - target: aarch64-apple-darwin
+            os: macos-latest
+            archive: tgz
+            musl: false
+          - target: x86_64-apple-darwin
+            os: macos-latest
+            archive: tgz
+            musl: false
+          - target: x86_64-pc-windows-msvc
+            os: windows-latest
+            archive: zip
+            musl: false
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Install musl-tools and kernel headers (static Linux)
+        if: matrix.musl
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y musl-tools linux-libc-dev
+          # aws-lc-sys's urandom.c includes <linux/random.h> -> <asm/types.h>,
+          # which Ubuntu places under /usr/include/<arch>-linux-gnu/asm while
+          # musl-gcc -nostdinc searches /usr/include/<arch>-linux-musl and
+          # /usr/include. Symlink only kernel headers so glibc never leaks in.
+          arch="$(uname -m)"
+          sudo ln -snf "/usr/include/${arch}-linux-gnu/asm" "/usr/include/${arch}-linux-musl/asm"
+          sudo ln -snf /usr/include/asm-generic "/usr/include/${arch}-linux-musl/asm-generic"
+          sudo ln -snf /usr/include/linux "/usr/include/${arch}-linux-musl/linux"
+
+      - name: Install Rust toolchain (1.94.0)
+        uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master as of 2026-12-04
+        with:
+          toolchain: "1.94.0"
+          targets: ${{ matrix.target }}
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: release-${{ matrix.target }}
+
+      - name: Build release binary (Unix)
+        if: matrix.archive == 'tgz'
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ "${{ matrix.musl }}" = "true" ]; then
+            target_env="$(printf '%s' "${{ matrix.target }}" | tr '-' '_')"
+            export "CC_${target_env}=musl-gcc"
+          fi
+          cargo build --release --locked --target ${{ matrix.target }}
+
+      - name: Build release binary (Windows)
+        if: matrix.archive == 'zip'
+        shell: pwsh
+        run: cargo build --release --locked --target ${{ matrix.target }}
+
+      # Measured on macOS: the Local Network permission tracks ad hoc signed
+      # binaries by signing identifier. The linker's default ad hoc signature
+      # names the binary after a build hash, so each release would look like a
+      # new program to a scheduled job. Sign with one fixed identifier instead.
+      # Apple's TN3179 says only an Apple-issued identity makes that tracking
+      # guaranteed; this is not one.
+      - name: Sign with a stable identifier (macOS)
+        if: contains(matrix.target, 'apple-darwin')
+        shell: bash
+        run: |
+          set -euo pipefail
+          bin="target/${{ matrix.target }}/release/uniscope"
+          codesign --force --sign - --identifier io.github.igrigorik.uniscope "${bin}"
+          codesign --verify --strict "${bin}"
+          codesign -dv "${bin}" 2>&1 | grep -qx 'Identifier=io.github.igrigorik.uniscope'
+
+      # Run what is about to be shipped. A build that links is not yet a binary
+      # that starts.
+      - name: Smoke-test the built binary (Unix)
+        if: matrix.archive == 'tgz'
+        shell: bash
+        run: |
+          set -euo pipefail
+          bin="target/${{ matrix.target }}/release/uniscope"
+          want="uniscope ${RELEASE_TAG#v}"
+          got="$("${bin}" --version)"
+          test "${got}" = "${want}" || { echo "::error::${bin} reports '${got}', expected '${want}'"; exit 1; }
+          # Output is captured before it is searched: `grep -q` closing a pipe
+          # early would make the binary fail on a write, and the step with it.
+          rules="$("${bin}" check --list-rules)"
+          grep -q 'governance\.channel_auto' <<<"${rules}"
+          scratch="$(mktemp -d)"
+          report="$(HOME="${scratch}" XDG_DATA_HOME="${scratch}/data" XDG_CONFIG_HOME="${scratch}/config" \
+            UNIFI_API_KEY=smoke "${bin}" doctor --json)"
+          grep -q '"ok": true' <<<"${report}"
+          if [ "${{ matrix.musl }}" = "true" ]; then
+            # Negative control (Rule 2a): confirm readelf detects a dynamic ELF
+            # on this runner before trusting absence of INTERP/NEEDED on ours.
+            ctrl_headers="$(readelf -l /usr/bin/env)"
+            grep -q 'INTERP' <<<"${ctrl_headers}" || { echo "::error::readelf negative control failed on /usr/bin/env"; exit 1; }
+            prog_headers="$(readelf -l "${bin}")"
+            dyn_section="$(readelf -d "${bin}")"
+            if grep -q 'INTERP' <<<"${prog_headers}" || grep -q 'NEEDED' <<<"${dyn_section}"; then
+              echo "::error::${bin} is dynamically linked"
+              exit 1
+            fi
+          fi
+
+      - name: Smoke-test the built binary (Windows)
+        if: matrix.archive == 'zip'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $bin = "target\${{ matrix.target }}\release\uniscope.exe"
+          $want = "uniscope " + $env:RELEASE_TAG.TrimStart("v")
+          $got = (& $bin --version)
+          if ($LASTEXITCODE -ne 0 -or $got -ne $want) { throw "$bin reports '$got', expected '$want'" }
+          $rules = (& $bin check --list-rules) -join "`n"
+          if ($LASTEXITCODE -ne 0 -or $rules -notmatch 'governance\.channel_auto') { throw "check --list-rules did not list the rules" }
+          # The binary embeds the skill and the default ruleset as checked
+          # out. A CRLF checkout would ship different bytes on Windows.
+          $embedded = @(Get-ChildItem -Recurse -File "skills\uniscope" | ForEach-Object { $_.FullName }) + "config\default.toml"
+          if ($embedded.Count -lt 3) { throw "expected the skill's files and the default ruleset, found $($embedded.Count) file(s)" }
+          foreach ($file in $embedded) {
+            if ((Get-Content -Raw $file) -match "`r") { throw "$file was checked out with CRLF line endings" }
+          }
+
+      - name: Package tarball (Unix)
+        if: matrix.archive == 'tgz'
+        shell: bash
+        run: |
+          set -euo pipefail
+          tag="${RELEASE_TAG}"
+          stage="uniscope-${tag}-${{ matrix.target }}"
+          mkdir -p "${stage}/skills"
+          cp "target/${{ matrix.target }}/release/uniscope" "${stage}/"
+          cp README.md SECURITY.md LICENSE "${stage}/"
+          # The skill directory: SKILL.md and the reference pages, which are
+          # also the documentation the README links to.
+          cp -R skills/uniscope "${stage}/skills/uniscope"
+          test -f "${stage}/skills/uniscope/SKILL.md"
+          test -f "${stage}/skills/uniscope/references/commands.md"
+          # The binary carries its dependencies' code, so the archive carries
+          # their licence texts. Fails the build if any crate has none.
+          python3 tools/third-party-notices.py --target ${{ matrix.target }} \
+            --output "${stage}/THIRD-PARTY-NOTICES.txt"
+          tar -czf "${stage}.tar.gz" "${stage}"
+          rm -rf "${stage}"
+
+      - name: Package zip (Windows)
+        if: matrix.archive == 'zip'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $tag = $env:RELEASE_TAG
+          $stage = "uniscope-$tag-${{ matrix.target }}"
+          New-Item -ItemType Directory -Path "$stage\skills" -Force | Out-Null
+          Copy-Item "target\${{ matrix.target }}\release\uniscope.exe" "$stage\"
+          Copy-Item README.md, SECURITY.md, LICENSE "$stage\"
+          Copy-Item -Recurse "skills\uniscope" "$stage\skills\uniscope"
+          foreach ($file in "SKILL.md", "references\commands.md") {
+            if (-not (Test-Path "$stage\skills\uniscope\$file")) { throw "the archive is missing skills\uniscope\$file" }
+          }
+          python tools/third-party-notices.py --target ${{ matrix.target }} --output "$stage\THIRD-PARTY-NOTICES.txt"
+          if ($LASTEXITCODE -ne 0) { throw "could not write the third-party licence notices" }
+          Compress-Archive -Path $stage -DestinationPath "$stage.zip" -Force
+          Remove-Item -Recurse -Force $stage
+
+      # The installer is a second program that ships with the release. Run it
+      # against the archive just built, under the PowerShell that Windows
+      # ships with.
+      - name: Test the installer against the built archive (Windows)
+        if: matrix.archive == 'zip'
+        shell: powershell
+        run: |
+          $ErrorActionPreference = "Stop"
+          $tag = $env:RELEASE_TAG
+          & .\tools\test-install.ps1 -Archive "uniscope-$tag-${{ matrix.target }}.zip" -Tag $tag
+          if ($LASTEXITCODE -ne 0) { throw "tools\test-install.ps1 failed" }
+
+      - name: Upload build artifact
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-${{ matrix.target }}
+          path: |
+            uniscope-*.tar.gz
+            uniscope-*.zip
+
+  # Read-only preparation shared by both manual dispatch rehearsals and real tag
+  # pushes: verifies all 5 expected archives arrived, computes SHA256SUMS.txt
+  # once, renders and syntax-checks Formula/uniscope.rb once, and stages the
+  # exact artifacts downstream write jobs consume. Receives no secrets.
+  prepare:
+    name: Prepare Release Bundle & Formula
+    needs: [gate, build]
+    runs-on: ubuntu-latest
+    env:
+      TAG: ${{ needs.gate.outputs.tag }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Download all 5 target archives
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: release-*
+          path: dist
+          merge-multiple: true
+
+      - name: Verify archives, generate SHA256SUMS.txt, and render Formula/uniscope.rb
+        run: |
+          set -euo pipefail
+          for f in \
+            "uniscope-${TAG}-x86_64-unknown-linux-musl.tar.gz" \
+            "uniscope-${TAG}-aarch64-unknown-linux-musl.tar.gz" \
+            "uniscope-${TAG}-aarch64-apple-darwin.tar.gz" \
+            "uniscope-${TAG}-x86_64-apple-darwin.tar.gz" \
+            "uniscope-${TAG}-x86_64-pc-windows-msvc.zip"; do
+            test -s "dist/${f}" || { echo "::error::missing or empty dist/${f}"; exit 1; }
+          done
+
+          (cd dist && sha256sum uniscope-*.tar.gz uniscope-*.zip > SHA256SUMS.txt && cat SHA256SUMS.txt)
+          cp tools/install.sh dist/install.sh
+          cp tools/install.ps1 dist/install.ps1
+
+          VERSION="${TAG#v}"
+          sha_of() {
+            sha256sum "dist/uniscope-${TAG}-${1}.tar.gz" | awk '{ print $1 }'
+          }
+          SHA_MAC_ARM="$(sha_of aarch64-apple-darwin)"
+          SHA_MAC_X64="$(sha_of x86_64-apple-darwin)"
+          SHA_LIN_ARM="$(sha_of aarch64-unknown-linux-musl)"
+          SHA_LIN_X64="$(sha_of x86_64-unknown-linux-musl)"
+
+          mkdir -p formula
+          cat > formula/uniscope.rb <<EOF
+          class Uniscope < Formula
+            desc "Read-only flight recorder and differential-diagnosis CLI for UniFi WiFi"
+            homepage "https://github.com/igrigorik/uniscope"
+            version "${VERSION}"
+            license "MIT"
+
+            on_macos do
+              if Hardware::CPU.arm?
+                url "https://github.com/igrigorik/uniscope/releases/download/${TAG}/uniscope-${TAG}-aarch64-apple-darwin.tar.gz"
+                sha256 "${SHA_MAC_ARM}"
+              else
+                url "https://github.com/igrigorik/uniscope/releases/download/${TAG}/uniscope-${TAG}-x86_64-apple-darwin.tar.gz"
+                sha256 "${SHA_MAC_X64}"
+              end
+            end
+
+            on_linux do
+              if Hardware::CPU.arm?
+                url "https://github.com/igrigorik/uniscope/releases/download/${TAG}/uniscope-${TAG}-aarch64-unknown-linux-musl.tar.gz"
+                sha256 "${SHA_LIN_ARM}"
+              else
+                url "https://github.com/igrigorik/uniscope/releases/download/${TAG}/uniscope-${TAG}-x86_64-unknown-linux-musl.tar.gz"
+                sha256 "${SHA_LIN_X64}"
+              end
+            end
+
+            def install
+              bin.install "uniscope"
+              prefix.install "THIRD-PARTY-NOTICES.txt"
+            end
+
+            test do
+              assert_match version.to_s, shell_output("#{bin}/uniscope --version")
+            end
+          end
+          EOF
+          ruby -c formula/uniscope.rb
+
+      - name: Upload prepared release bundle
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: prepared-release
+          path: dist/*
+
+      - name: Upload prepared Homebrew formula
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: prepared-formula
+          path: formula/uniscope.rb
+
+  publish:
+    name: Publish GitHub Release
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    needs: prepare
+    permissions:
+      contents: write
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download prepared release bundle
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: prepared-release
+          path: dist
+
+      - name: Upload to GitHub Release
+        uses: softprops/action-gh-release@b8fc24e13ab96efed5a0dd7ec0e96411a26065e3 # v3.1.0
+        with:
+          files: |
+            dist/uniscope-*.tar.gz
+            dist/uniscope-*.zip
+            dist/SHA256SUMS.txt
+            dist/install.sh
+            dist/install.ps1
+          generate_release_notes: true
+
+  update-homebrew:
+    name: Update Homebrew tap
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    needs: [prepare, publish]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Require HOMEBREW_TAP_TOKEN
+        env:
+          TAP_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+        run: |
+          if [ -z "${TAP_TOKEN}" ]; then
+            echo "::error::HOMEBREW_TAP_TOKEN is not configured on igrigorik/uniscope"
+            exit 1
+          fi
+
+      - name: Checkout igrigorik/homebrew-tap
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: igrigorik/homebrew-tap
+          token: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+          path: tap
+
+      - name: Download prepared Homebrew formula
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: prepared-formula
+          path: tap/Formula
+
+      - name: Commit and push Formula/uniscope.rb
+        env:
+          VERSION: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          test -s tap/Formula/uniscope.rb
+          cd tap
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add Formula/uniscope.rb
+          if git diff --cached --quiet; then
+            echo "Homebrew formula unchanged."
+            exit 0
+          fi
+          git commit -m "uniscope ${VERSION#v}"
+          git push origin HEAD
+
+  # Publishing a crate version cannot be undone, so it runs after every other
+  # channel has succeeded.
+  publish-crates:
+    name: Publish to crates.io
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    needs: [publish, update-homebrew]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Install Rust toolchain (1.94.0)
+        uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master as of 2026-12-04
+        with:
+          toolchain: "1.94.0"
+
+      - name: Publish crate to crates.io
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
+        run: |
+          set -euo pipefail
+          if [ -z "${CARGO_REGISTRY_TOKEN}" ]; then
+            echo "::error::CARGO_REGISTRY_TOKEN is not configured on igrigorik/uniscope"
+            exit 1
+          fi
+          cargo publish --locked
