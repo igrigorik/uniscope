@@ -204,7 +204,7 @@ A confirmed prediction shows the metric did what was written down in advance. It
 ## Boundaries
 
 - **It never writes to the controller.** There is no command, flag or credential that does. What that guarantee rests on, and what the tool does to protect your API key, is in [SECURITY.md](SECURITY.md).
-- **Snapshots hold what the controller returned,** including Wi-Fi passphrases and device keys. Never share the snapshot archives. Reports are safer and still worth reading before you publish one.
+- **Keep the store private.** New captures omit known credential fields, not all sensitive data. Older snapshots and events may contain Wi-Fi passphrases and device keys. Never share the archives. Review reports before publishing. See [SECURITY.md](SECURITY.md).
 - **UniFi only.** Built exclusively for UniFi Network (`10.1+` on UniFi OS; verified on `10.5.67` through `11.1.61`). On Network `11.x` where the hourly report endpoints return HTTP 200 with no rows, `check` says so and falls back to rules that sample from snapshots. `collect --platform classic` supports the self-hosted controller path layout (fixture-tested; primary target is UniFi OS `10.1+`).
 - **It owns observation and grading, not actuation.** [`unpoller`](https://github.com/unpoller/unpoller) exports metrics to dashboards; [`unifi-mcp`](https://github.com/sirkirby/unifi-mcp), [Terraform](https://github.com/ubiquiti-community/terraform-provider-unifi), or the Console UI apply changes while `uniscope` keeps the flight record and grades whether they worked.
 - **CLI, JSON, and log are the public contract.** `src/lib.rs` is internal and may change between releases.

@@ -39,7 +39,7 @@ use crate::diff::{
     ChangeEvent, claimable_addresses_from_projection, diff_projections,
     diff_snapshots_with_projections, projection_meta_moved_note,
 };
-use crate::log::{Snapshot, config_projection};
+use crate::log::{Snapshot, comparison_projection};
 use crate::ruleset::Ruleset;
 
 /// Machine-readable `history --json` contract version.
@@ -329,7 +329,7 @@ fn project_all_parallel(snapshots: &[(u64, Snapshot)], ruleset: &Ruleset) -> Vec
     if total <= 1 {
         return snapshots
             .iter()
-            .map(|(_, s)| config_projection(&s.responses, ruleset))
+            .map(|(_, s)| comparison_projection(s, ruleset))
             .collect();
     }
     let workers = std::thread::available_parallelism()
@@ -350,7 +350,7 @@ fn project_all_parallel(snapshots: &[(u64, Snapshot)], ruleset: &Ruleset) -> Vec
                         let Some((_, snap)) = snapshots.get(i) else {
                             break;
                         };
-                        local.push((i, config_projection(&snap.responses, ruleset)));
+                        local.push((i, comparison_projection(snap, ruleset)));
                     }
                     local
                 })

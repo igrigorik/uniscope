@@ -328,7 +328,16 @@ pub fn assemble_snapshot(
     for result in results {
         let (record, response) = into_record(result);
         fetches.push(record);
-        if let Some((key, body)) = response {
+        if let Some((key, mut body)) = response {
+            // I21 metadata contains `dropped_keys`, assembled here rather
+            // than copied from the controller. Only project the retained rows.
+            if key == "get_setting" {
+                if let Some(rows) = body.get_mut("data") {
+                    crate::minimize::snapshot(rows);
+                }
+            } else {
+                crate::minimize::snapshot(&mut body);
+            }
             responses.insert(key, body);
         }
     }

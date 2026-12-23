@@ -560,6 +560,9 @@ fn attribute_one(
     // spelling of the records (backfill carries updates[]; the all feed's
     // MADE_CHANGES rows do not and therefore cannot field-match).
     let corroboration = match find_admin_match(&change, &evidence.admin_activity, window) {
+        AdminMatch::Withheld => Corroboration::EventsUnavailable {
+            reason: "collection withheld field detail in this window; cannot establish a unique match or vendor silence".to_string(),
+        },
         AdminMatch::One(event_id, actor, occurred_at_ms) => Corroboration::EventFound {
             event_id,
             actor,
@@ -775,14 +778,26 @@ fn find_admin_match(
                 continue;
             }
         }
-        let Some(updates) = record.get("updates").and_then(Value::as_array) else {
-            continue;
-        };
-        let matches_field = updates.iter().any(|u| {
-            u.get("property_path").and_then(Value::as_str) == Some(change.path.as_str())
-                && values_agree(u.get("old_value"), change.from.as_ref())
-                && values_agree(u.get("new_value"), change.to.as_ref())
-        });
+        let matches_field = record
+            .get("updates")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .any(|u| {
+                u.get("property_path").and_then(Value::as_str) == Some(change.path.as_str())
+                    && values_agree(u.get("old_value"), change.from.as_ref())
+                    && values_agree(u.get("new_value"), change.to.as_ref())
+            });
+        // A different, partially withheld record might also match. Never
+        // infer silence or a unique actor from our own omissions (I21a).
+        if !matches_field
+            && record
+                .get("uniscope_updates_withheld")
+                .and_then(Value::as_bool)
+                == Some(true)
+        {
+            return AdminMatch::Withheld;
+        }
         if matches_field {
             // Controlled API and browser-console writes both recorded
             // meta.actor=API. Prefer the admin name because that literal does
@@ -813,6 +828,7 @@ fn find_admin_match(
 }
 
 enum AdminMatch {
+    Withheld,
     None,
     One(String, Option<String>, u64),
     Ambiguous(usize),

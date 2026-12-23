@@ -51,8 +51,7 @@ impl Method {
 /// with a `"data"` array plus pagination fields; the v2 client-connection GET
 /// returns a bare JSON array. Per-entry evidence grades live in the module
 /// header table above — most are Measured (live probe, fixture corpus), not all.
-/// Recorded per fetch because responses are stored verbatim, so every shape
-/// is inherited.
+/// Recorded per fetch before capture projection (I21/I21a).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum EnvelopeShape {
     V1MetaData,

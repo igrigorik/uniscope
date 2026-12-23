@@ -20,6 +20,7 @@ pub mod fields;
 pub mod grade;
 pub mod history;
 pub mod log;
+mod minimize;
 pub mod quiet;
 pub mod registry;
 pub mod ruleset;

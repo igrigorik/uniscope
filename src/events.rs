@@ -306,8 +306,7 @@ pub struct Cursor {
 }
 
 /// One line of `events/all.jsonl`. `id`/`ts_ms` are hoisted from the record
-/// for cheap tail scans; `record` itself is the vendor's row verbatim
-/// (nothing reshapes it).
+/// for cheap tail scans; new `record` values are diagnostic projections (I21a).
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(untagged)]
 pub enum StreamLine {
@@ -1592,7 +1591,7 @@ pub fn backfill_category<F: Fetcher>(
                         saw_strictly_below_hw = true;
                     }
                 }
-                _ => fresh.push((ts, id, row.clone())),
+                _ => fresh.push((ts, id, crate::minimize::event(row))),
             }
         }
         if saw_strictly_below_hw {
@@ -1828,7 +1827,7 @@ pub fn sync_client_connection<F: Fetcher>(
         if !seen_this_run.insert(id.clone()) {
             continue;
         }
-        fresh.push((ts, id, row.clone()));
+        fresh.push((ts, id, crate::minimize::event(row)));
     }
 
     let classified_high_water = fresh.iter().map(|(ts, _, _)| *ts).max();
@@ -1997,7 +1996,7 @@ pub fn sync_events<F: Fetcher>(
                         saw_strictly_below_hw = true;
                     }
                 }
-                _ => fresh.push((ts, id, row.clone())),
+                _ => fresh.push((ts, id, crate::minimize::event(row))),
             }
         }
         if saw_strictly_below_hw {

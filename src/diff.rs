@@ -22,7 +22,7 @@
 use serde::Serialize;
 use serde_json::{Map, Value};
 
-use crate::log::{Snapshot, config_projection};
+use crate::log::{Snapshot, comparison_projection};
 use crate::ruleset::Ruleset;
 
 pub const DIFF_SCHEMA: u32 = 1;
@@ -120,8 +120,8 @@ pub fn diff_snapshots(
     target: &Snapshot,
     ruleset: &Ruleset,
 ) -> (Vec<ChangeEvent>, Vec<String>) {
-    let old = config_projection(&baseline.responses, ruleset);
-    let new = config_projection(&target.responses, ruleset);
+    let old = comparison_projection(baseline, ruleset);
+    let new = comparison_projection(target, ruleset);
     diff_snapshots_with_projections(baseline, &old, target, &new, ruleset)
 }
 
@@ -300,7 +300,7 @@ fn diff_rows(
     for (id, new_row) in &new_by {
         if !old_by.contains_key(id) {
             // Whole-row contents are deliberately NOT emitted: a new wlan row
-            // carries its passphrase, and an add-event exists to say THAT it
+            // may carry a passphrase, and an add-event exists to say THAT it
             // appeared, not to echo it.
             changes.push(ChangeEvent {
                 surface: surface.to_string(),

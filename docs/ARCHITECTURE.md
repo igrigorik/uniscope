@@ -41,7 +41,7 @@ Nine direct dependencies, no async runtime, no database, no daemon.
 | Crate | Used for |
 |---|---|
 | `ureq`, `rustls`, `http` | Synchronous HTTP/1.1 client, confined to `src/transport.rs`. TLS is rustls (`aws-lc-rs`) against the system trust store (`rustls-platform-verifier`); there is no OpenSSL, HTTP/2, or async runtime in the tree. |
-| `serde`, `serde_json` | The artifact schema, and storage of controller responses as received (key order preserved; `get/setting` is projected first, I21). |
+| `serde`, `serde_json` | The artifact schema, and storage of retained responses (key order preserved; I21/I21a). |
 | `toml` | Parse-only ruleset and overlay loader. |
 | `sha2`, `zstd` | Content hashes and snapshot / monthly event-archive compression (standard frames only; legacy decoders and dictionary training disabled). |
 | `clap` | The command line (plain text; ANSI color crates omitted). |
@@ -56,7 +56,7 @@ The API key comes from `UNIFI_API_KEY` or, on macOS, a Keychain entry. It is nev
 | `fields` | Typed decode of controller JSON into `Option`-valued fields | Fill in an absent value |
 | `registry`, `transport` | The closed list of `(method, path)` reads; the HTTP session, with bounded response bodies and error text that carries the HTTP status and nothing from the body | Admit a write method |
 | `collect` | Site resolution (`I12`), the snapshot fetch plan (injecting discovered AP MACs into `report/hourly.ap`), bounded 4-worker parallel fetching, and `I21` `get/setting` projection | Mutate controller state or bypass `registry` |
-| `log` | The snapshot store (schema 5), site locking, the disposable index, the integrity and drift hashes, the config projection | Interpret |
+| `log` | The snapshot store (schema 6), site locking, the disposable index, the integrity and drift hashes, the config projection | Interpret |
 | `events` | Cursor-and-gap sync of the event feed, monthly `.jsonl.zst` archive rollover/verification, field-detail sidecars, per-client history, the collector run record | Merge surfaces by id |
 | `ruleset`, `quiet` | The embedded default ruleset and its overlay: classification, `[controller]`, `[retention]`, thresholds, redaction, `[[quiet]]` and rule-scoped `[[context]]` | Ignore an unknown key |
 | `diff`, `history`, `attribute` | Net difference between two snapshots; every observed transition across the log; attribution to predictions and corroboration against events | Change a snapshot |
@@ -150,6 +150,7 @@ Numbers are identifiers that code and tests cite. They are not a sequence, and s
 - **I19a — A gap in the event stream is a record.** No rule treats an interval that overlaps a gap as observed.
 - **I20 — Every change has an attribution.** It is attributed to a prediction or to nobody. A third state, attribution to a device-plane event, is defined and not yet produced.
 - **I21 — Secret-dense objects are collected as declared projections.** `get/setting` is reduced to an allow-list before it reaches disk, and the snapshot records that it was.
+- **I21a — Minimize before persistence.** `minimize` removes credential-named subtrees recursively before snapshot hashing and compression (schema 6). Unknown configuration otherwise stays observable (I22). Apply the same exclusions to legacy config comparisons so upgrading is not a password removal. Event sync, backfill and client history keep only selected diagnostic fields. Keep an admin update only for selected RF and WLAN paths with numeric, boolean or null values; drop unsupported updates whole, since missing values would weaken attribution checks. A withholding marker prevents inferring silence or a unique match from missing detail. This sacrifices some actor matches and credential rotation visibility. Neither projection depends on output rules. Synthetic coverage: `collect_snapshot`, `events_sync`, `backfill`, `diff_config`.
 - **I22 — Classification is data.** What counts as configuration is declared in the ruleset. On mixed endpoints an unlisted field is treated as configuration, so ignorance costs noise and never silence.
 - **I22a — Classification recurses.** Telemetry patterns name nested paths, and the same failure direction applies at every depth.
 - **I23 — One command syncs every surface a claim depends on.** `collect --events` refreshes the feed and the sidecars attribution reads.

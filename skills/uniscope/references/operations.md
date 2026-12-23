@@ -92,7 +92,7 @@ When `collect` fails on macOS with `No route to host`, it prints a hint naming t
 
 Under the data directory, each site has its own directory holding compressed snapshots, the event log, the prediction ledger and the record of collection runs. On Unix a site's directory and everything in it is created readable by its owner only. The store is not encrypted.
 
-Snapshots hold what the controller returned, which includes Wi-Fi passphrases, device keys and MAC addresses. Do not share the snapshot archives. Reports are safer, and still worth reading before you publish one: redaction in `diff` and `history` works from field names and value shapes, and can miss a short secret under an unexpected name.
+New snapshots omit known credential fields and events keep selected diagnostic fields. Older captures can still hold Wi-Fi passphrases and device keys. Even new captures can contain sensitive text and MAC addresses. Never share the store. Reports are safer, and still worth reading before you publish one: redaction in `diff` and `history` works from field names and value shapes, and can miss a short secret under an unexpected name.
 
 The log is append-only by convention, not by enforcement. Read it with the commands; do not open the archives by hand.
 

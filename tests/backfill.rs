@@ -86,6 +86,37 @@ fn read_surface(store: &EventStore, surface: &str) -> Vec<StreamLine> {
 }
 
 #[test]
+fn sidecars_discard_opaque_updates_without_inventing_partial_matches() {
+    let dir = scratch("minimal-backfill");
+    let store = EventStore::open(&dir, "s").unwrap();
+    let site = Site::resolved("s").unwrap();
+    for endpoint in backfill_endpoints() {
+        let row = json!({"id":"e1", "timestamp":100, "key":"MADE_CHANGES_ONE_SETTING_OBJECT",
+        "updates":[
+            {"property_path":"x_passphrase", "old_value":"OMIT", "new_value":"OMIT"},
+            {"property_path":"enabled", "new_value":{"password":"OMIT"}},
+            {"property_path":"unknown", "new_value":"OMIT"}, {"old_value":"OMIT"},
+            {"property_path":"radio_table[wifi0].channel", "old_value":6, "new_value":11, "extra":"OMIT"}
+        ]});
+        let pager = MockCategoryPager {
+            rows_by_endpoint: HashMap::from([(endpoint.name(), vec![row])]),
+            page_size: 3,
+            fail: None,
+        };
+        backfill_category(&pager, &site, &store, &endpoint, Some(1000)).unwrap();
+        let text = fs::read_to_string(store.backfill_path(endpoint.name())).unwrap();
+        assert!(!text.contains("OMIT"));
+        let line: Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(line["record"]["uniscope_updates_withheld"], true);
+        assert_eq!(
+            line["record"]["updates"],
+            json!([{"property_path":"radio_table[wifi0].channel", "old_value":6, "new_value":11}])
+        );
+    }
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
 fn backfill_set_is_the_decided_two_categories() {
     let names: Vec<&str> = backfill_endpoints().iter().map(|e| e.name()).collect();
     assert_eq!(

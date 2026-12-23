@@ -15,7 +15,7 @@
 //! `tests/fields_decode.rs` is the tripwire on top, and its scanner is dumb
 //! enough that even naming the attribute here would trip it — hence this
 //! wording. The typed model is
-//! constructed ON READ from the verbatim raw responses and never persisted —
+//! constructed ON READ from the retained responses and never persisted —
 //! a decode bug is fixable retroactively across the whole log.
 //!
 //! Scope is demand-driven: a field is decoded when a rule or a view consumes

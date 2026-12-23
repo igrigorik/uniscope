@@ -129,8 +129,7 @@ pub(crate) fn strip_uri_userinfo(raw: &str) -> String {
 }
 
 /// A completed HTTP exchange with a registered endpoint. `body` is the raw
-/// response verbatim, envelope included — nothing upstream of the log is
-/// allowed to reshape it.
+/// response including its envelope, before capture policy (I21/I21a).
 #[derive(Debug)]
 pub struct FetchOk {
     pub endpoint: &'static str,

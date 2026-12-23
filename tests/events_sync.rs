@@ -120,6 +120,27 @@ fn event_ids(lines: &[StreamLine]) -> Vec<String> {
 }
 
 #[test]
+fn feed_retains_only_diagnostic_event_fields() {
+    let dir = scratch("minimal-feed");
+    let store = EventStore::open(&dir, "s").unwrap();
+    let pager = MockPager::new(vec![
+        json!({"id":"e1", "timestamp":100, "key":"CLIENT_ROAMED_2",
+            "message":"OMIT", "parameters":{"CLIENT":{"id":"client", "password":"OMIT"},
+            "NEW_FIELD":{"name":"OMIT"}, "SIGNAL_STRENGTH":{"name":-61}},
+            "meta":{"actor":"API", "extra":"OMIT"}, "admin":{"name":{"nested":"OMIT"}}
+        }),
+    ]);
+    sync_events(&pager, &Site::resolved("s").unwrap(), &store, Some(1000)).unwrap();
+    let text = fs::read_to_string(store.feed_path()).unwrap();
+    assert!(!text.contains("OMIT"));
+    let row: Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(row["record"]["parameters"]["CLIENT"]["id"], "client");
+    assert_eq!(row["record"]["parameters"]["SIGNAL_STRENGTH"]["name"], -61);
+    assert_eq!(row["record"]["key"], "CLIENT_ROAMED_2");
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
 fn first_run_pages_to_floor_and_appends_ascending() {
     // Newest-first from the controller; oldest-first on disk.
     let pager = MockPager::new(vec![
@@ -713,7 +734,7 @@ fn sync_client_connection_fetches_bare_array_appends_ascending_and_deduplicates(
 
     // Controller returns V2 bare array newest-first (plus an in-batch duplicate).
     let rows = json!([
-        {"id": "c3", "timestamp": 3_000, "key": "CLIENT_ROAMED_2"},
+        {"id": "c3", "timestamp": 3_000, "key": "CLIENT_ROAMED_2", "token":"OMIT"},
         {"id": "c1", "timestamp": 1_000, "key": "CLIENT_CONNECTED"},
         {"id": "c2", "timestamp": 2_000, "key": "CLIENT_ROAMED_2"},
         {"id": "c2", "timestamp": 2_000, "key": "CLIENT_ROAMED_2"}
@@ -740,6 +761,7 @@ fn sync_client_connection_fetches_bare_array_appends_ascending_and_deduplicates(
         "expected backfill file at {}",
         expected_path.display()
     );
+    assert!(!fs::read_to_string(&expected_path).unwrap().contains("OMIT"));
     let (lines, anomalies) = read_stream(&expected_path).unwrap();
     assert_eq!(anomalies, 0);
     assert_eq!(event_ids(&lines), vec!["c1", "c2", "c3"]);

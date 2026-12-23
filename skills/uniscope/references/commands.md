@@ -39,7 +39,7 @@ The transcripts on this page are generated. [`tests/doc_transcripts.rs`](https:/
 
 ```console
 $ uniscope inspect radios
-snapshot 2026-09-01T05-00-00Z  ·  8205b5e03864  ·  site default  ·  view: radios
+snapshot 2026-09-01T05-00-00Z  ·  88c483d522ea  ·  site default  ·  view: radios
 DEVICE      MAC                RADIO  BAND  CFG_CH  OP_CH  BW  TX_DBM  CU%  OTHER%  STA
 Hallway AP  aa:bb:cc:dd:ee:02  wifi1  na    auto    149    80  26      10   6       0
 Hallway AP  aa:bb:cc:dd:ee:02  wifi0  ng    1       1      40  22      34   24      1
@@ -47,7 +47,7 @@ Office AP   aa:bb:cc:dd:ee:01  wifi1  na    44      44     80  22      12   5   
 Office AP   aa:bb:cc:dd:ee:01  wifi0  ng    6       6      20  15      18   8       1
 
 $ uniscope inspect wlans
-snapshot 2026-09-01T05-00-00Z  ·  8205b5e03864  ·  site default  ·  view: wlans
+snapshot 2026-09-01T05-00-00Z  ·  88c483d522ea  ·  site default  ·  view: wlans
 NAME          ON   BANDS  BTM  RRM  FT   PMF       WPA   DTIM(2/5)  ROAM_ASST
 example-wifi  yes  2g,5g  yes  no   yes  disabled  wpa2  1/3        na:-75
 ```
@@ -91,7 +91,7 @@ not evaluated on this log (7 of 36): capacity.radio_tx_retry_sustained,
   throughput.client_tx_retry_sustained, ap_health.cpu_elevated_above_baseline,
   ap_health.device_temperature_elevated, ap_health.vap_anomalies_persistent
   — the usable input each needs was absent or insufficient. See the INDET reasons; NOT the same as checked-and-clean.
-snapshot 2026-09-01T05-00-00Z  ·  8205b5e03864
+snapshot 2026-09-01T05-00-00Z  ·  88c483d522ea
 15 finding(s)  ·  9 indeterminate  ·  4 at warn or above
 (11 info finding(s) hidden by --severity warn)
 
@@ -303,7 +303,7 @@ uniscope history "stat_device[*].radio_table[*].channel"     # filter by address
 ```console
 $ uniscope history
 4 snapshots · 2026-09-01T02:00:00Z .. 2026-09-01T05:00:00Z · median gap 60m · longest gap 60m
-watched 153 addresses · 2 moved
+watched 152 addresses · 2 moved
 
 stat_device[Office AP].radio_table[wifi0].channel  (aa:bb:cc:dd:ee:01)  11 → 6  within 1h00m ending 2026-09-01T03:00:00Z  (held 1 sample(s), span unobservable from one sample)
 stat_device[Hallway AP].radio_table[wifi0].ht  (aa:bb:cc:dd:ee:02)  20 → 40  within 1h00m ending 2026-09-01T05:00:00Z  (held 3 sample(s), 2h00m)

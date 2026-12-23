@@ -284,6 +284,35 @@ fn covered_field_detail_that_names_nothing_indicts_the_vendor_not_us() {
     assert!(!out[0].unlogged);
 }
 
+#[test]
+fn withheld_updates_do_not_prove_vendor_silence() {
+    let mut evidence = no_events();
+    evidence.admin_activity.push(event(
+        "system_log_admin_activity",
+        1_400_000,
+        "a1",
+        json!({"uniscope_updates_withheld":true, "updates":[]}),
+    ));
+    let out = attribute(vec![channel_change()], &[], &evidence, WINDOW);
+    assert!(matches!(
+        out[0].corroboration,
+        Corroboration::EventsUnavailable { .. }
+    ));
+    assert!(!out[0].unlogged);
+
+    // Even a retained match may not be unique. Check both arrival orders.
+    evidence.admin_activity.push(event("system_log_admin_activity", 1_500_000, "a2",
+        json!({"updates":[{"property_path":"radio_table[wifi0].channel", "old_value":11,"new_value":3}]})));
+    for _ in 0..2 {
+        evidence.admin_activity.reverse();
+        let out = attribute(vec![channel_change()], &[], &evidence, WINDOW);
+        assert!(matches!(
+            out[0].corroboration,
+            Corroboration::EventsUnavailable { .. }
+        ));
+    }
+}
+
 /// Every way the accusation can be UNEARNED. Each is a way of telling the
 /// operator the vendor omitted something we never actually looked for.
 ///

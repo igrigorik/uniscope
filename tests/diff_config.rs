@@ -157,6 +157,20 @@ fn wlanconf_field_change_uses_the_bare_vendor_path() {
 }
 
 #[test]
+fn capture_policy_change_is_not_a_password_removal() {
+    let mut responses = Map::new();
+    responses.insert(
+        "rest_wlanconf".into(),
+        json!({"data":[{"_id":"wlan", "enabled":true}]}),
+    );
+    let mut old = snapshot_of(responses.clone(), 1000);
+    old.schema = 5;
+    let new = snapshot_of(responses, 2000);
+    old.responses.get_mut("rest_wlanconf").unwrap()["data"][0]["x_passphrase"] = json!("legacy");
+    assert!(diff_snapshots(&old, &new, &rules()).0.is_empty());
+}
+
+#[test]
 fn secret_convention_values_are_redacted_but_the_change_is_reported() {
     let mut base = corpus_responses();
     let mut changed = base.clone();

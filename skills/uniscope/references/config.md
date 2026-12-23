@@ -142,7 +142,7 @@ redact = ["x_*", "*key*", "*token*", "*secret*", "*password*", "*passphrase*", "
 opaque_min_len = 48
 ```
 
-The **change** to a secret field is always reported; only the value is withheld. A key rotation is real signal and stays visible as an event.
+Output redaction withholds values, not changes. Separately, collection omits known credential fields before storage, so a key rotation may leave no observable change. Output rules cannot restore omitted fields.
 
 This section governs the values `diff` and `history` print, in their human and JSON output. It does not redact what other commands print: `inspect wlans` leaves secrets out by construction, and `check`, `inspect` and `series` print names, MAC addresses and readings as the controller gave them.
 

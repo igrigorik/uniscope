@@ -1,8 +1,8 @@
 //! The append-only snapshot store — the raw layer everything else reads.
 //!
 //! A snapshot is one self-describing artifact: schema version, collector
-//! version, controller identity, the reachability matrix (I9), and every raw
-//! response verbatim. It is written atomically
+//! version, controller identity, the reachability matrix (I9), and the retained
+//! responses (I21/I21a). It is written atomically
 //! (temp file + rename in the same directory, so a torn write is impossible),
 //! compressed with zstd, and never modified afterwards: this module exposes
 //! append and read, and nothing else (I1).
@@ -44,7 +44,7 @@ use crate::ruleset::Ruleset;
 
 /// Current artifact schema. Readers reject anything newer (I8): silent
 /// best-effort parsing of a future schema is how logs rot undetected.
-pub const SCHEMA: u32 = 5;
+pub const SCHEMA: u32 = 6;
 
 /// Maximum decompressed snapshot payload size (128 MiB). Caps memory usage so
 /// corrupted or hostile zstd frames (decompression bombs) fail loudly instead
@@ -76,6 +76,7 @@ pub fn decompress_bounded(compressed: &[u8], max_bytes: usize) -> Result<Vec<u8>
 // drift hashes are not comparable across a bump (compare with `diff`), and
 // every earlier schema remains loadable — `snapshot_store` pins the wire
 // shapes of 1–4.
+//   5 → 6  omit credential fields before hashing (I21a).
 //   4 → 5  nested arrays are sorted by the same row key `diff` joins on
 //          (I24). Before, a reordered nested array keyed by something other
 //          than `name` moved the drift hash while `diff` reported nothing.
@@ -85,6 +86,16 @@ pub fn decompress_bounded(compressed: &[u8], max_bytes: usize) -> Result<Vec<u8>
 //          `stat_device` became exclude-mode. Each snapshot records its
 //          ruleset fingerprint in `drift_basis` from here on.
 //   1 → 2  nested named arrays are sorted by name.
+
+/// Compare legacy data on the same field set as new captures. Otherwise the
+/// first upgraded collect would look like an operator removing credentials.
+pub(crate) fn comparison_projection(snapshot: &Snapshot, ruleset: &Ruleset) -> Value {
+    let mut projected = config_projection(&snapshot.responses, ruleset);
+    if snapshot.schema < 6 {
+        crate::minimize::snapshot(&mut projected);
+    }
+    projected
+}
 
 /// One snapshot artifact. Everything needed to interpret it five years from
 /// now, with no code available, is inside it.
@@ -125,7 +136,7 @@ pub struct Snapshot {
     pub drift_basis: Vec<String>,
     /// The reachability matrix (I9): completeness is data, not metadata.
     pub fetches: Vec<FetchRecord>,
-    /// Raw responses verbatim, keyed by registry endpoint name. Key order and
+    /// Captured responses (I21/I21a), keyed by registry endpoint name. Key order and
     /// body key order are preserved on round-trip (serde_json preserve_order).
     pub responses: Map<String, Value>,
 }
@@ -162,7 +173,7 @@ pub struct FetchRecord {
 pub enum FetchOutcome {
     /// The endpoint answered. `rows: Some(0)` means "answered with nothing" —
     /// a different fact from `Failed` and from "healthy" (I10). `rows: None`
-    /// means the response shape defied counting; the verbatim body remains.
+    /// means the response shape defied counting; the capture policy still applies.
     Ok { envelope: String, rows: Option<u64> },
     /// The exchange failed. The error text is data; `collect` records it and
     /// keeps going.
@@ -230,8 +241,7 @@ pub fn validate_site_name(name: &str) -> Result<(), String> {
 }
 
 /// Create `path` (and parents) and restrict the leaf directory to `0700` on
-/// Unix, because L0 snapshots store verbatim `rest_wlanconf` and `stat_device`
-/// payloads containing wireless keys.
+/// Unix, because even projected captures contain sensitive local data.
 pub(crate) fn ensure_private_dir(path: &Path) -> std::io::Result<()> {
     fs::create_dir_all(path)?;
     #[cfg(unix)]
@@ -972,11 +982,8 @@ pub fn drift_basis(ruleset: &Ruleset) -> Vec<String> {
 /// whose shape defies row extraction is projected verbatim — shape-honest,
 /// still hashable.
 ///
-/// Note on secrets: exclude-mode means vendor `x_*` fields (device auth keys)
-/// are classified config and so enter the hash. That is deliberate and safe —
-/// key rotation is a real event worth noticing, the raw log already holds these
-/// values verbatim on the operator's own disk, and the diff layer redacts
-/// every `x_*` VALUE before it can reach a report.
+/// Collection omits credential fields before hashing. Keep output redaction
+/// independent: older artifacts and unexpected fields can still hold secrets.
 pub fn config_projection(responses: &Map<String, Value>, ruleset: &Ruleset) -> Value {
     let mut projection = Map::new();
 
