@@ -4,15 +4,16 @@
 use std::process::{Command, Stdio};
 
 fn reader_closes_immediately(args: &[&str]) -> (std::process::ExitStatus, String) {
-    let mut child = Command::new(env!("CARGO_BIN_EXE_uniscope"))
+    let (reader, writer) = std::io::pipe().expect("create stdout pipe");
+    // Drop the read end BEFORE spawning so the child's very first write to
+    // stdout hits EPIPE / ERROR_NO_DATA deterministically with no timing race.
+    drop(reader);
+    let out = Command::new(env!("CARGO_BIN_EXE_uniscope"))
         .args(args)
-        .stdout(Stdio::piped())
+        .stdout(Stdio::from(writer))
         .stderr(Stdio::piped())
-        .spawn()
-        .expect("spawn uniscope");
-    // Drop the read end before the child writes: its first write gets EPIPE.
-    drop(child.stdout.take());
-    let out = child.wait_with_output().expect("wait");
+        .output()
+        .expect("run uniscope");
     (
         out.status,
         String::from_utf8_lossy(&out.stderr).into_owned(),
@@ -21,7 +22,7 @@ fn reader_closes_immediately(args: &[&str]) -> (std::process::ExitStatus, String
 
 #[test]
 fn closed_stdout_exits_quietly() {
-    // Several commands that print a large report without needing a log.
+    // Several commands that print a report without needing a log.
     for args in [
         &["config", "defaults"][..],
         &["check", "--list-rules"][..],
@@ -34,8 +35,8 @@ fn closed_stdout_exits_quietly() {
             "{args:?} must exit 141, got {status:?}"
         );
         assert!(
-            !stderr.contains("panicked"),
-            "{args:?} printed a panic:\n{stderr}"
+            stderr.is_empty(),
+            "{args:?} wrote unexpected stderr on closed stdout:\n{stderr}"
         );
     }
 }
