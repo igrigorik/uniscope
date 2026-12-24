@@ -30,7 +30,7 @@ use crate::types::{Db, Dbm, Mac, Mbps, Percent, UnixSeconds, Window};
 /// Device identity for a radio. Join key is the MAC: device NAMES collide
 /// (Measured — the redacted corpus contains two distinct APs both named
 /// "device-1"), so anything keyed by name silently merges radios.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct DeviceRef {
     pub mac: String,
     pub name: Option<String>,
@@ -57,7 +57,7 @@ pub struct DeviceRef {
 /// owns it, with no console-UI equivalent. `Unrecognized` preserves any third
 /// spelling verbatim rather than collapsing it into absence (rule 3: a
 /// present-but-strange value is a different fact from a missing one).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum ChannelSetting {
     Pinned(u16),
     Auto,
@@ -65,7 +65,7 @@ pub enum ChannelSetting {
 }
 
 /// Intent: one `radio_table` entry (config plane).
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct RadioConfig {
     /// Vendor radio name within the device, e.g. `wifi0` — the intra-device
     /// join key to stats, and the vendor's own FieldPath index (I18a).
@@ -98,7 +98,7 @@ pub struct RadioConfig {
 /// channel movement (Measured), which is consistent with `auto_enabled`
 /// gating execution and does not isolate it. A rule that keys on one boolean
 /// would be asserting a mechanism nobody has measured.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct OptimizerPolicy {
     pub enabled: Option<bool>,
     pub auto_enabled: Option<bool>,
@@ -119,7 +119,7 @@ pub struct OptimizerPolicy {
 // all of them.
 
 /// Telemetry: one `radio_table_stats` entry (observation plane).
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct RadioStats {
     pub name: Option<String>,
     pub band: Option<String>,
@@ -175,7 +175,7 @@ impl RadioStats {
 /// pairing is the point: separating them would bury the
 /// pinned-vs-auto and configured-vs-operating comparisons. Joined per device
 /// by radio `name`; an unpaired side stays `None` rather than being invented.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct Radio {
     pub device: DeviceRef,
     pub config: Option<RadioConfig>,
@@ -187,7 +187,7 @@ pub struct Radio {
 /// Every measurement field is `Option<T>` (I2): absence stays absent, and
 /// `speed_mbps` must always be read alongside `up` (a down port reports `speed: 10`
 /// on the gateway and `speed: 0` on an access point — measured on the corpus).
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct PortLink {
     pub port_idx: Option<u64>,
     pub name: Option<String>,
@@ -208,7 +208,7 @@ pub struct PortLink {
 }
 
 /// One wired/wireless neighbor entry from `stat/device`'s `lldp_table[]`.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct LldpNeighbor {
     /// 1-based local port index (`local_port_idx` when `>= 1`; `-1` on
     /// wireless mesh `vwiresta` interfaces decodes to `None`).
@@ -233,7 +233,7 @@ pub struct PortPeer {
 }
 
 /// Device-level physical and liveness state from `stat/device`.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct DeviceHealth {
     pub mac: String,
     pub name: Option<String>,
@@ -285,7 +285,7 @@ pub struct DeviceHealth {
 /// a third model's `wifi0` reports `avg=927`, `min=315`, `max=5068`. Attaching a unit
 /// (such as `ms` or `us`) would fabricate a claim the vendor payload does not
 /// support (I2 / Rule 5).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct VapTxLatency {
     pub avg: Option<u64>,
     pub min: Option<u64>,
@@ -295,7 +295,7 @@ pub struct VapTxLatency {
 }
 
 /// Per-VAP anomaly and latency telemetry from `stat/device`'s `vap_table[]`.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct VapTelemetry {
     pub device: DeviceRef,
     pub bssid: Option<String>,
@@ -332,7 +332,7 @@ impl VapTelemetry {
 }
 
 /// Client RF observation from `stat/sta`.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct ClientRf {
     pub mac: Option<String>,
     /// Operator-assigned display name, when set.
@@ -442,7 +442,7 @@ pub struct WlanConfig {
 }
 
 /// One WAN alerting monitor entry from `stat/health` (`uptime_stats.WAN.alerting_monitors[]`).
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct WanMonitor {
     pub target: Option<String>,
     pub monitor_type: Option<String>,
@@ -451,7 +451,7 @@ pub struct WanMonitor {
 }
 
 /// Site subsystem health summary from `stat/health` (`wan`, `www`, `wlan`, `lan`).
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct HealthSummary {
     pub wan_status: Option<String>,
     pub wan_num_disconnected: Option<u64>,

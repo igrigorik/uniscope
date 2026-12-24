@@ -2,7 +2,7 @@
 
 use std::process::ExitCode;
 
-use super::corpus::SnapshotCorpus;
+use super::corpus::{LoadMode, SnapshotCorpus};
 use super::diag;
 use super::{
     CatalogGroup, CatalogRow, CheckArgs, CheckSeverityFilter, GlobalArgs, Progress, SiteContext,
@@ -294,168 +294,41 @@ fn format_explainer_for_terminal(section: &str) -> String {
     out
 }
 
-/// Exit contract for `check` (output contract v2): 0 = ran, nothing at Warn
-/// or above; 1 = at least one Warn+ finding; 2 = could not run (no log, no
-/// snapshot, ambiguous site, unreadable artifact). Indeterminate results do
-/// NOT affect the exit code — they are honesty, not alarm.
-pub(crate) fn run(args: CheckArgs, global: GlobalArgs) -> ExitCode {
-    if args.list_rules {
-        print!("{}", render_rules_catalog());
-        return ExitCode::SUCCESS;
-    }
-    let catalog = uniscope::check::rule_catalog();
-    if let Some(ref raw_rule) = args.explain {
-        let wanted = raw_rule.trim();
-        if wanted.is_empty() {
-            diag!("uniscope: --explain requires a rule ID (run `uniscope check --list-rules`)");
-            return ExitCode::from(2);
-        }
-        if let Some(section) = super::skills::find_rule_explainer(wanted) {
-            print!("{}", format_explainer_for_terminal(section));
-            return ExitCode::SUCCESS;
-        }
-        let needle = wanted.to_ascii_lowercase();
-        let suggestions: Vec<&str> = catalog
-            .iter()
-            .map(|r| r.id)
-            .filter(|id| {
-                if wanted.contains('*') {
-                    uniscope::ruleset::glob_match(wanted, id)
-                } else {
-                    id.to_ascii_lowercase().contains(&needle)
-                }
-            })
-            .collect();
-        if suggestions.is_empty() {
-            diag!(
-                "uniscope: unknown rule {:?} for --explain (run `uniscope check --list-rules` \
-                 to see all {} rule IDs)",
-                uniscope::quiet::sanitize_terminal(wanted),
-                catalog.len()
-            );
-        } else {
-            diag!(
-                "uniscope: unknown rule {:?} for --explain; matching rule IDs: {}",
-                uniscope::quiet::sanitize_terminal(wanted),
-                suggestions.join(", ")
-            );
-        }
-        return ExitCode::from(2);
-    }
-    let rule_selection = match resolve_rule_selection(&args.rules, &catalog) {
-        Ok(sel) => sel,
-        Err(e) => {
-            diag!("uniscope: {e}");
-            return ExitCode::from(2);
-        }
+/// Everything `check` decides, as data: the longitudinal rules over `corpus_data`
+/// (newest snapshot last), the collector and event-stream rules, and the strict
+/// selection boundary. `uniscope otel push` reports the same findings by calling
+/// this, so a dashboard and `check` cannot disagree.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn evaluate_report(
+    corpus_data: &SnapshotCorpus,
+    unreadable: &[String],
+    ruleset: &uniscope::ruleset::Ruleset,
+    site_dir: &std::path::Path,
+    since_ms: Option<u64>,
+    selected_ids: Option<&std::collections::BTreeSet<&'static str>>,
+    progress: &Progress,
+    frames: &uniscope::frame::FrameStore,
+) -> uniscope::check::CheckReport {
+    let Some((_, snapshot)) = corpus_data.loaded.last() else {
+        return uniscope::check::CheckReport::default();
     };
-    let since_ms = match args.since.as_deref() {
-        None => None,
-        Some(spec) => match parse_duration_ms(spec) {
-            Some(ms) => Some(ms),
-            None => {
-                diag!("uniscope: --since {spec:?}: use forms like 7d or 36h");
-                return ExitCode::from(2);
-            }
-        },
-    };
-    let SiteContext {
-        data_dir,
-        ruleset,
-        site,
-        site_dir,
-    } = match SiteContext::resolve(&global, args.cfg.config) {
-        Ok(ctx) => ctx,
-        Err(code) => return code,
-    };
-
-    let progress = Progress::new("loading snapshots", !args.json);
-    // Predicate-only `--rule` selection without `--since` needs only the newest
-    // snapshot (`O(1)` decompression regardless of corpus length). If the newest
-    // archive on disk is corrupt (`Err`), fall back to `load_since_with_progress`
-    // so the newest readable snapshot is selected and the corrupt file reported.
-    let mut predicate_skipped_older: Option<usize> = None;
-    let corpus_data = if since_ms.is_none()
-        && rule_selection
-            .as_ref()
-            .is_some_and(|sel| sel.all_predicates)
-        && let Ok(newest) = SnapshotCorpus::load_newest(&data_dir, &site)
-    {
-        match newest.latest {
-            Some(pair) => {
-                predicate_skipped_older = Some(newest.total_listed.saturating_sub(1));
-                SnapshotCorpus {
-                    loaded: vec![pair],
-                    unreadable: Vec::new(),
-                    anomalies: newest.anomalies,
-                    excluded_before_since: 0,
-                }
-            }
-            None => SnapshotCorpus {
-                loaded: Vec::new(),
-                unreadable: Vec::new(),
-                anomalies: newest.anomalies,
-                excluded_before_since: 0,
-            },
-        }
-    } else {
-        match SnapshotCorpus::load_since_with_progress(&data_dir, &site, since_ms, &progress) {
-            Ok(c) => c,
-            Err(e) => {
-                progress.finish();
-                diag!("uniscope: {e}");
-                return ExitCode::from(2);
-            }
-        }
-    };
-    if !corpus_data.anomalies.is_empty() {
-        progress.finish();
-    }
-    for anomaly in &corpus_data.anomalies {
-        diag!(
-            "note: {} — {}",
-            uniscope::quiet::sanitize_terminal(&anomaly.path.display().to_string()),
-            anomaly.reason
-        );
-    }
-    if corpus_data.total_snapshots() == 0 {
-        progress.finish();
-        diag!(
-            "uniscope: no snapshots for site {site:?} under {} — run `collect --snapshot` first",
-            data_dir.display()
-        );
-        return ExitCode::from(2);
-    }
-    let unreadable: Vec<String> = corpus_data
-        .unreadable
+    let frame_arcs: Vec<Option<std::sync::Arc<uniscope::frame::HistoryFrame>>> = corpus_data
+        .loaded
         .iter()
-        .map(|(r, e)| format!("{}: {e}", r.stamp))
+        .map(|(r, _)| frames.get(&r.integrity_hash))
         .collect();
-    let Some((latest, snapshot)) = corpus_data.loaded.last() else {
-        progress.finish();
-        diag!(
-            "uniscope: no snapshot under {} could be read — {} unreadable",
-            data_dir.display(),
-            unreadable.len()
-        );
-        for u in &unreadable {
-            diag!("  {u}");
-        }
-        return ExitCode::from(2);
-    };
     let history: Vec<uniscope::series::SeriesInput> = corpus_data
         .loaded
         .iter()
-        .map(|(r, s)| uniscope::series::SeriesInput::of(r, s))
+        .zip(&frame_arcs)
+        .map(|((r, s), f)| uniscope::series::SeriesInput::of_framed(r, s, f.as_deref()))
         .collect();
 
-    let corpus = summarize_check_corpus(&corpus_data.loaded, unreadable.len());
-    let selected_ids = rule_selection.as_ref().map(|s| &s.ids);
     let want = |id: &str| selected_ids.is_none_or(|s| s.contains(id));
 
     progress.phase("evaluating rules");
-    let mut report = uniscope::check::run_rules_over_log_selected(&history, &ruleset, selected_ids);
-    for u in &unreadable {
+    let mut report = uniscope::check::run_rules_over_log_selected(&history, ruleset, selected_ids);
+    for u in unreadable {
         // Not a silent skip: on the healthy `load_newest` fast-path `unreadable`
         // is empty; it is non-empty only when the newest archive on disk failed
         // to load (falling back to an older snapshot) or when a historical
@@ -482,7 +355,7 @@ pub(crate) fn run(args: CheckArgs, global: GlobalArgs) -> ExitCode {
     }
 
     if want(uniscope::check::RULE_COLLECTOR_TRANSPORT_FAILURES) {
-        match uniscope::events::read_collector_runs(&site_dir) {
+        match uniscope::events::read_collector_runs(site_dir) {
             Ok((runs, unparsable)) => {
                 if !runs.is_empty() || unparsable > 0 {
                     report
@@ -602,7 +475,7 @@ pub(crate) fn run(args: CheckArgs, global: GlobalArgs) -> ExitCode {
                             uniscope::check::roaming_event_rules(
                                 &mut report,
                                 Some(&stream),
-                                &ruleset,
+                                ruleset,
                                 &client_names,
                                 &device_names,
                             );
@@ -632,7 +505,7 @@ pub(crate) fn run(args: CheckArgs, global: GlobalArgs) -> ExitCode {
                         uniscope::check::roaming_event_rules(
                             &mut report,
                             None,
-                            &ruleset,
+                            ruleset,
                             &client_names,
                             &device_names,
                         );
@@ -653,7 +526,7 @@ pub(crate) fn run(args: CheckArgs, global: GlobalArgs) -> ExitCode {
                 uniscope::check::roaming_event_rules(
                     &mut report,
                     None,
-                    &ruleset,
+                    ruleset,
                     &client_names,
                     &device_names,
                 );
@@ -676,6 +549,177 @@ pub(crate) fn run(args: CheckArgs, global: GlobalArgs) -> ExitCode {
             .retain(|i| i.rule == "check" || sel.contains(i.rule));
         report.rules_evaluated.retain(|r| sel.contains(r));
     }
+    report
+}
+
+/// Exit contract for `check` (output contract v2): 0 = ran, nothing at Warn
+/// or above; 1 = at least one Warn+ finding; 2 = could not run (no log, no
+/// snapshot, ambiguous site, unreadable artifact). Indeterminate results do
+/// NOT affect the exit code — they are honesty, not alarm.
+pub(crate) fn run(args: CheckArgs, global: GlobalArgs) -> ExitCode {
+    if args.list_rules {
+        print!("{}", render_rules_catalog());
+        return ExitCode::SUCCESS;
+    }
+    let catalog = uniscope::check::rule_catalog();
+    if let Some(ref raw_rule) = args.explain {
+        let wanted = raw_rule.trim();
+        if wanted.is_empty() {
+            diag!("uniscope: --explain requires a rule ID (run `uniscope check --list-rules`)");
+            return ExitCode::from(2);
+        }
+        if let Some(section) = super::skills::find_rule_explainer(wanted) {
+            print!("{}", format_explainer_for_terminal(section));
+            return ExitCode::SUCCESS;
+        }
+        let needle = wanted.to_ascii_lowercase();
+        let suggestions: Vec<&str> = catalog
+            .iter()
+            .map(|r| r.id)
+            .filter(|id| {
+                if wanted.contains('*') {
+                    uniscope::ruleset::glob_match(wanted, id)
+                } else {
+                    id.to_ascii_lowercase().contains(&needle)
+                }
+            })
+            .collect();
+        if suggestions.is_empty() {
+            diag!(
+                "uniscope: unknown rule {:?} for --explain (run `uniscope check --list-rules` \
+                 to see all {} rule IDs)",
+                uniscope::quiet::sanitize_terminal(wanted),
+                catalog.len()
+            );
+        } else {
+            diag!(
+                "uniscope: unknown rule {:?} for --explain; matching rule IDs: {}",
+                uniscope::quiet::sanitize_terminal(wanted),
+                suggestions.join(", ")
+            );
+        }
+        return ExitCode::from(2);
+    }
+    let rule_selection = match resolve_rule_selection(&args.rules, &catalog) {
+        Ok(sel) => sel,
+        Err(e) => {
+            diag!("uniscope: {e}");
+            return ExitCode::from(2);
+        }
+    };
+    let since_ms = match args.since.as_deref() {
+        None => None,
+        Some(spec) => match parse_duration_ms(spec) {
+            Some(ms) => Some(ms),
+            None => {
+                diag!("uniscope: --since {spec:?}: use forms like 7d or 36h");
+                return ExitCode::from(2);
+            }
+        },
+    };
+    let SiteContext {
+        data_dir,
+        ruleset,
+        site,
+        site_dir,
+    } = match SiteContext::resolve(&global, args.cfg.config) {
+        Ok(ctx) => ctx,
+        Err(code) => return code,
+    };
+
+    let progress = Progress::new("loading snapshots", !args.json);
+    let frames = uniscope::frame::FrameStore::new();
+    // Predicate-only `--rule` selection without `--since` needs only the newest
+    // snapshot (`O(1)` decompression regardless of corpus length). If the newest
+    // archive on disk is corrupt (`Err`), fall back to `load_since_with_progress`
+    // so the newest readable snapshot is selected and the corrupt file reported.
+    let mut predicate_skipped_older: Option<usize> = None;
+    let corpus_data = if since_ms.is_none()
+        && rule_selection
+            .as_ref()
+            .is_some_and(|sel| sel.all_predicates)
+        && let Ok(newest) = SnapshotCorpus::load_newest(&data_dir, &site)
+    {
+        match newest.latest {
+            Some(pair) => {
+                predicate_skipped_older = Some(newest.total_listed.saturating_sub(1));
+                SnapshotCorpus {
+                    loaded: vec![pair],
+                    unreadable: Vec::new(),
+                    anomalies: newest.anomalies,
+                    excluded_before_since: 0,
+                }
+            }
+            None => SnapshotCorpus {
+                loaded: Vec::new(),
+                unreadable: Vec::new(),
+                anomalies: newest.anomalies,
+                excluded_before_since: 0,
+            },
+        }
+    } else {
+        match SnapshotCorpus::load_since_with_progress(
+            &data_dir,
+            &site,
+            since_ms,
+            &progress,
+            LoadMode::Frames(&frames),
+        ) {
+            Ok(c) => c,
+            Err(e) => {
+                progress.finish();
+                diag!("uniscope: {e}");
+                return ExitCode::from(2);
+            }
+        }
+    };
+    if !corpus_data.anomalies.is_empty() {
+        progress.finish();
+    }
+    for anomaly in &corpus_data.anomalies {
+        diag!(
+            "note: {} — {}",
+            uniscope::quiet::sanitize_terminal(&anomaly.path.display().to_string()),
+            anomaly.reason
+        );
+    }
+    if corpus_data.total_snapshots() == 0 {
+        progress.finish();
+        diag!(
+            "uniscope: no snapshots for site {site:?} under {} — run `collect --snapshot` first",
+            data_dir.display()
+        );
+        return ExitCode::from(2);
+    }
+    let unreadable: Vec<String> = corpus_data
+        .unreadable
+        .iter()
+        .map(|(r, e)| format!("{}: {e}", r.stamp))
+        .collect();
+    let Some((latest, snapshot)) = corpus_data.loaded.last() else {
+        progress.finish();
+        diag!(
+            "uniscope: no snapshot under {} could be read — {} unreadable",
+            data_dir.display(),
+            unreadable.len()
+        );
+        for u in &unreadable {
+            diag!("  {u}");
+        }
+        return ExitCode::from(2);
+    };
+    let corpus = summarize_check_corpus(&corpus_data.loaded, unreadable.len());
+    let selected_ids = rule_selection.as_ref().map(|s| &s.ids);
+    let mut report = evaluate_report(
+        &corpus_data,
+        &unreadable,
+        &ruleset,
+        &site_dir,
+        since_ms,
+        selected_ids,
+        &progress,
+        &frames,
+    );
 
     // Clear progress cleanly before printing any report output to stdout.
     progress.finish();

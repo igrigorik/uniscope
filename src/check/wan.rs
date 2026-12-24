@@ -82,12 +82,12 @@ pub(super) fn rule_wan_health_degraded(
         let Some(ts_ms) = input.collected_at_ms else {
             continue;
         };
-        let Some(summary) = health(input.responses) else {
+        let Some(summary) = input.health() else {
             continue;
         };
         clocked_map.entry(ts_ms).or_default().push(HealthObs {
             stamp: input.stamp,
-            summary,
+            summary: summary.into_owned(),
         });
     }
 

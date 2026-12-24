@@ -2,7 +2,7 @@
 
 use std::process::ExitCode;
 
-use super::corpus::SnapshotCorpus;
+use super::corpus::{LoadMode, SnapshotCorpus};
 use super::diag;
 use super::{GlobalArgs, HistoryArgs, SiteContext, parse_duration_ms};
 
@@ -34,15 +34,21 @@ pub(crate) fn run(args: HistoryArgs, global: GlobalArgs) -> ExitCode {
         Err(code) => return code,
     };
     let progress = super::Progress::new("loading snapshots", !args.json);
-    let corpus =
-        match SnapshotCorpus::load_since_with_progress(&data_dir, &site, since_ms, &progress) {
-            Ok(c) => c,
-            Err(e) => {
-                progress.finish();
-                diag!("uniscope: {e}");
-                return ExitCode::from(2);
-            }
-        };
+    let interner = uniscope::history::ProjectionInterner::new();
+    let corpus = match SnapshotCorpus::load_since_with_progress(
+        &data_dir,
+        &site,
+        since_ms,
+        &progress,
+        LoadMode::Projected(&ruleset, &interner),
+    ) {
+        Ok(c) => c,
+        Err(e) => {
+            progress.finish();
+            diag!("uniscope: {e}");
+            return ExitCode::from(2);
+        }
+    };
     let excluded_before_since = corpus.excluded_before_since;
     // A snapshot with no clock cannot be placed on a time axis, and guessing one
     // would put a fabricated bracket around a real change.
@@ -71,7 +77,7 @@ pub(crate) fn run(args: HistoryArgs, global: GlobalArgs) -> ExitCode {
     }
 
     progress.phase("building history");
-    let h = uniscope::history::build(&loaded, &ruleset);
+    let h = uniscope::history::build_interned(&loaded, &ruleset, Some(&interner));
     progress.finish();
     let shown: Vec<&uniscope::history::AddressHistory> = match &args.filter {
         None => h.addresses.iter().collect(),

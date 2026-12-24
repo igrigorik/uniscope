@@ -67,6 +67,7 @@ fn predict(
 fn inputs<'a>(rows: &'a [(u64, Map<String, Value>)]) -> Vec<SeriesInput<'a>> {
     rows.iter()
         .map(|(clock, r)| SeriesInput {
+            frame: None,
             stamp: "s",
             integrity_hash: None,
             collected_at_ms: Some(*clock),

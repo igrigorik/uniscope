@@ -20,6 +20,22 @@ use super::Progress;
 /// multiplying peak decompressed buffer memory on high-core hosts.
 const MAX_LOAD_WORKERS: usize = 8;
 
+/// What a loader keeps of each snapshot.
+#[derive(Clone, Copy)]
+pub(crate) enum LoadMode<'a> {
+    /// Everything, parsed.
+    Full,
+    /// Longitudinal readers only: each snapshot is decoded into a
+    /// `HistoryFrame` (kept in the store, by integrity hash) and its parsed
+    /// responses dropped; the newest keeps its full responses too.
+    Frames(&'a uniscope::frame::FrameStore),
+    /// Only the config projection and `get_setting` (`uniscope::history::reduce_to_projection`).
+    Projected(
+        &'a uniscope::ruleset::Ruleset,
+        &'a uniscope::history::ProjectionInterner,
+    ),
+}
+
 /// Load `refs` in parallel using scoped worker threads while preserving exact
 /// input order in the returned vector (so both `loaded` and `unreadable`
 /// lists stay deterministic regardless of thread scheduling).
@@ -27,7 +43,26 @@ pub(crate) fn load_many(
     store: &SnapshotStore,
     refs: Vec<SnapshotRef>,
     progress: &Progress,
+    mode: LoadMode<'_>,
 ) -> Vec<(SnapshotRef, Result<Snapshot, StoreError>)> {
+    let load_one = |reference: &SnapshotRef| match mode {
+        LoadMode::Full => store.load(reference),
+        LoadMode::Frames(frames) => store.load_for_history(reference).map(|mut snapshot| {
+            frames.insert(
+                &reference.integrity_hash,
+                uniscope::frame::HistoryFrame::from_responses_scoped(
+                    &snapshot.responses,
+                    frames.scope,
+                ),
+            );
+            snapshot.responses = serde_json::Map::new();
+            snapshot
+        }),
+        LoadMode::Projected(ruleset, interner) => store.load(reference).map(|mut snapshot| {
+            uniscope::history::reduce_to_projection(&mut snapshot, ruleset, interner);
+            snapshot
+        }),
+    };
     let total = refs.len();
     if total == 0 {
         return Vec::new();
@@ -35,7 +70,7 @@ pub(crate) fn load_many(
     if total == 1 {
         let mut iter = refs.into_iter();
         let reference = iter.next().expect("checked total == 1");
-        let res = store.load(&reference);
+        let res = load_one(&reference);
         return vec![(reference, res)];
     }
 
@@ -58,7 +93,7 @@ pub(crate) fn load_many(
                     loop {
                         let i = next_idx.fetch_add(1, AtomicOrdering::Relaxed);
                         let Some(reference) = refs.get(i) else { break };
-                        let res = store.load(reference);
+                        let res = load_one(reference);
                         let done = done_count.fetch_add(1, AtomicOrdering::Relaxed) + 1;
                         progress.update(done);
                         local.push((i, res));
@@ -79,6 +114,32 @@ pub(crate) fn load_many(
         .zip(slots)
         .map(|(r, res)| (r, res.expect("every snapshot slot was populated")))
         .collect()
+}
+
+/// A slim-loaded corpus keeps older snapshots reduced to what the longitudinal
+/// readers consult (`uniscope::slim`); the newest one feeds the predicates and
+/// the evidence renderers, so it is read again in full. An unreadable newest
+/// is reported like any other unreadable archive.
+fn restore_newest_in_full(
+    store: &SnapshotStore,
+    loaded: &mut Vec<(SnapshotRef, Snapshot)>,
+    unreadable: &mut Vec<(SnapshotRef, StoreError)>,
+) {
+    let Some((reference, _)) = loaded.last() else {
+        return;
+    };
+    match store.load(reference) {
+        Ok(full) => {
+            if let Some(last) = loaded.last_mut() {
+                last.1 = full;
+            }
+        }
+        Err(err) => {
+            if let Some((reference, _)) = loaded.pop() {
+                unreadable.push((reference, err));
+            }
+        }
+    }
 }
 
 /// Parse a snapshot filename's UTC second stamp (`YYYY-MM-DDTHH-MM-SSZ`) into
@@ -165,7 +226,21 @@ impl SnapshotCorpus {
         show_progress: bool,
     ) -> Result<Self, StoreError> {
         let progress = Progress::new("loading snapshots", show_progress);
-        let result = Self::load_with_progress(data_dir, site, &progress);
+        let result = Self::load_with_progress(data_dir, site, &progress, LoadMode::Full);
+        progress.finish();
+        result
+    }
+
+    /// [`Self::load`] for the longitudinal readers: every snapshot is decoded into
+    /// a frame in `frames` and dropped, except the newest, which is kept in full.
+    pub(crate) fn load_framed(
+        data_dir: &Path,
+        site: &str,
+        show_progress: bool,
+        frames: &uniscope::frame::FrameStore,
+    ) -> Result<Self, StoreError> {
+        let progress = Progress::new("loading snapshots", show_progress);
+        let result = Self::load_with_progress(data_dir, site, &progress, LoadMode::Frames(frames));
         progress.finish();
         result
     }
@@ -174,18 +249,22 @@ impl SnapshotCorpus {
         data_dir: &Path,
         site: &str,
         progress: &Progress,
+        mode: LoadMode<'_>,
     ) -> Result<Self, StoreError> {
         let store = SnapshotStore::open_readonly(data_dir, site)?;
         let listing = store.list()?;
         let mut loaded = Vec::with_capacity(listing.snapshots.len());
         let mut unreadable = Vec::new();
-        for (reference, res) in load_many(&store, listing.snapshots, progress) {
+        for (reference, res) in load_many(&store, listing.snapshots, progress, mode) {
             match res {
                 Ok(snapshot) => loaded.push((reference, snapshot)),
                 Err(error) => unreadable.push((reference, error)),
             }
         }
         loaded.sort_by(compare_loaded_snapshots);
+        if matches!(mode, LoadMode::Frames(_)) {
+            restore_newest_in_full(&store, &mut loaded, &mut unreadable);
+        }
         Ok(Self {
             loaded,
             unreadable,
@@ -210,9 +289,10 @@ impl SnapshotCorpus {
         site: &str,
         since_ms: Option<u64>,
         progress: &Progress,
+        mode: LoadMode<'_>,
     ) -> Result<Self, StoreError> {
         let Some(dur_ms) = since_ms else {
-            return Self::load_with_progress(data_dir, site, progress);
+            return Self::load_with_progress(data_dir, site, progress, mode);
         };
         let store = SnapshotStore::open_readonly(data_dir, site)?;
         let listing = store.list()?;
@@ -304,7 +384,7 @@ impl SnapshotCorpus {
         for (slot, loaded_item) in
             to_load_slots
                 .into_iter()
-                .zip(load_many(&store, to_load_refs, progress))
+                .zip(load_many(&store, to_load_refs, progress, mode))
         {
             ordered_candidates[slot] = Some(loaded_item);
         }
@@ -326,6 +406,15 @@ impl SnapshotCorpus {
         }
 
         loaded.sort_by(compare_loaded_snapshots);
+        if let LoadMode::Projected(ruleset, interner) = mode {
+            // Snapshots read while anchoring the window were loaded in full.
+            for (_, snapshot) in &mut loaded {
+                uniscope::history::reduce_to_projection(snapshot, ruleset, interner);
+            }
+        }
+        if matches!(mode, LoadMode::Frames(_)) {
+            restore_newest_in_full(&store, &mut loaded, &mut unreadable);
+        }
         Ok(Self {
             loaded,
             unreadable,
@@ -483,6 +572,7 @@ mod tests {
             "default",
             Some(5 * 3_600_000),
             &progress,
+            LoadMode::Full,
         )
         .unwrap();
         assert_eq!(recent.excluded_before_since, 6);
