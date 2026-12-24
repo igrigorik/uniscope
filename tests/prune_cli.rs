@@ -809,6 +809,9 @@ fn prune_event_archives_respects_month_end_cutoff_verifies_integrity_keeps_activ
     write_zst_archive("2025-12.jsonl.zst", month_start_ms(2025, 12).unwrap() + DAY);
     // 2. `2026-01.jsonl.zst`: entire month < 2026-02-14, valid -> ELIGIBLE!
     write_zst_archive("2026-01.jsonl.zst", month_start_ms(2026, 1).unwrap() + DAY);
+    // A second file with valid January content but a noncanonical name is
+    // foreign to the archive writer and must never become a prune candidate.
+    write_zst_archive("2026-+1.jsonl.zst", month_start_ms(2026, 1).unwrap() + DAY);
     // 3. `2026-02.jsonl.zst`: month ends 2026-03-01 > cutoff (2026-02-14) -> MUST BE KEPT!
     write_zst_archive("2026-02.jsonl.zst", month_start_ms(2026, 2).unwrap() + DAY);
     // 4. `2025-10.jsonl.zst`: corrupt zstd bytes -> MUST STAY ON DISK (`unreadable_kept`)!
@@ -847,7 +850,7 @@ fn prune_event_archives_respects_month_end_cutoff_verifies_integrity_keeps_activ
     let cfg_path = root.join("ev-ret.toml");
     fs::write(&cfg_path, "[retention]\nevents = \"30d\"\n").unwrap();
 
-    // Dry run: 2 eligible (`2025-12`, `2026-01`), 1 kept (`2026-02`), 2 unreadable (`2025-10`, `2025-11`), 1 anomaly.
+    // Dry run: 2 eligible, 1 kept, 3 unreadable, 2 anomalies (temp and foreign).
     let (code, stdout, stderr) =
         run_prune(&root, &["--config", cfg_path.to_str().unwrap(), "--json"]);
     assert_eq!(code, Some(0), "stderr: {stderr}");
@@ -863,7 +866,7 @@ fn prune_event_archives_respects_month_end_cutoff_verifies_integrity_keeps_activ
     assert_eq!(dry["events"]["newest_delete_month"], "2026-01");
     assert_eq!(dry["events"]["kept_archives"], 1);
     assert_eq!(dry["events"]["unreadable_kept"], 3);
-    assert_eq!(dry["events"]["anomalies_kept"], 1);
+    assert_eq!(dry["events"]["anomalies_kept"], 2);
 
     // Apply: deletes ONLY `2025-12.jsonl.zst` and `2026-01.jsonl.zst`!
     let (code, stdout, stderr) = run_prune(
@@ -877,6 +880,7 @@ fn prune_event_archives_respects_month_end_cutoff_verifies_integrity_keeps_activ
 
     assert!(!archive_dir.join("2025-12.jsonl.zst").exists());
     assert!(!archive_dir.join("2026-01.jsonl.zst").exists());
+    assert!(archive_dir.join("2026-+1.jsonl.zst").exists());
     assert!(
         archive_dir.join("2026-02.jsonl.zst").exists(),
         "straddling month 2026-02 must survive"
