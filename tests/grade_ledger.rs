@@ -180,6 +180,7 @@ fn pending_is_distinct_from_indeterminate() {
     assert_eq!(p.verdict, Verdict::Pending);
     assert!(p.detail.contains("due"), "{}", p.detail);
     assert_eq!(p.samples, 0, "a pending record reported samples");
+    assert!(p.corpus.is_empty());
 
     // Same record, deadline passed, but not enough samples.
     let i = grade_one(
@@ -189,6 +190,10 @@ fn pending_is_distinct_from_indeterminate() {
     );
     assert_eq!(i.verdict, Verdict::Indeterminate);
     assert!(i.detail.contains("too few"), "{}", i.detail);
+    // Four settled buckets share the same synthetic snapshot stamp. Falling
+    // short of nine prevents a verdict but does not erase the evidence.
+    assert_eq!(i.samples, 4);
+    assert_eq!(i.corpus, ["s"]);
     assert!(
         i.detail
             .contains("not the same as the prediction being wrong"),

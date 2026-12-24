@@ -249,7 +249,9 @@ pub fn grade_one(p: &Prediction, history: &[SeriesInput], now_ms: u64) -> Graded
     // pre-claim time even if it closed after. The same rule is correct for a
     // snapshot-sampled metric, where `at_ms` is the sample instant.
     let windowed = window(&series, p.recorded_at_ms, e.deadline_ms);
-    let m = match crate::series::measure(&windowed, e.min_samples, |_| false) {
+    // Measure the evidence first. A shortfall prevents a verdict, but the
+    // usable sample count and its source snapshots still belong in the grade.
+    let m = match crate::series::measure(&windowed, 1, |_| false) {
         Ok(m) => m,
         Err(why) => {
             let reason = match why {
@@ -261,14 +263,26 @@ pub fn grade_one(p: &Prediction, history: &[SeriesInput], now_ms: u64) -> Graded
                 crate::series::NotMeasurable::NoValues { points } => {
                     format!("{points} point(s) in the window, none with a usable value")
                 }
-                crate::series::NotMeasurable::TooFew { have, need } => format!(
-                    "{have} of the {need} required sample(s) in the window — too few to settle, \
-                     which is not the same as the prediction being wrong"
-                ),
+                crate::series::NotMeasurable::TooFew { .. } => {
+                    unreachable!("one usable point suffices for measurement")
+                }
             };
             return base(Verdict::Indeterminate, reason, 0, Vec::new());
         }
     };
+
+    if m.n < e.min_samples {
+        return base(
+            Verdict::Indeterminate,
+            format!(
+                "{} of the {} required sample(s) in the window — too few to settle, \
+                 which is not the same as the prediction being wrong",
+                m.n, e.min_samples
+            ),
+            m.n,
+            m.corpus,
+        );
+    }
 
     let vals = crate::series::usable_values(&windowed);
     debug_assert_eq!(vals.len(), m.n);
