@@ -1534,7 +1534,6 @@ fn cpu_spec_rejects_nan_and_inf_strings() {
     );
     let inputs = [
         uniscope::series::SeriesInput {
-            frame: None,
             stamp: "s1",
             integrity_hash: None,
             collected_at_ms: Some(10 * H),
@@ -1542,7 +1541,6 @@ fn cpu_spec_rejects_nan_and_inf_strings() {
             fetches: &[],
         },
         uniscope::series::SeriesInput {
-            frame: None,
             stamp: "s2",
             integrity_hash: None,
             collected_at_ms: Some(11 * H),
@@ -1550,7 +1548,6 @@ fn cpu_spec_rejects_nan_and_inf_strings() {
             fetches: &[],
         },
         uniscope::series::SeriesInput {
-            frame: None,
             stamp: "s3",
             integrity_hash: None,
             collected_at_ms: Some(12 * H),
@@ -1771,7 +1768,6 @@ fn series_index_is_equivalent_to_build_from_across_all_specs_and_edge_cases() {
 
     let inputs = [
         SeriesInput {
-            frame: None,
             stamp: "s1",
             integrity_hash: Some("hash1"),
             collected_at_ms: Some(11 * H + 30 * 60_000),
@@ -1779,7 +1775,6 @@ fn series_index_is_equivalent_to_build_from_across_all_specs_and_edge_cases() {
             fetches: &[],
         },
         SeriesInput {
-            frame: None,
             stamp: "s2",
             integrity_hash: Some("hash2"),
             collected_at_ms: Some(14 * H),
@@ -1787,7 +1782,6 @@ fn series_index_is_equivalent_to_build_from_across_all_specs_and_edge_cases() {
             fetches: &[],
         },
         SeriesInput {
-            frame: None,
             stamp: "s3",
             integrity_hash: Some("hash3"),
             collected_at_ms: Some(15 * H),
@@ -1795,7 +1789,6 @@ fn series_index_is_equivalent_to_build_from_across_all_specs_and_edge_cases() {
             fetches: &[],
         },
         SeriesInput {
-            frame: None,
             stamp: "s4",
             integrity_hash: Some("hash4"),
             collected_at_ms: Some(16 * H),
@@ -1803,7 +1796,6 @@ fn series_index_is_equivalent_to_build_from_across_all_specs_and_edge_cases() {
             fetches: &failed_fetches,
         },
         SeriesInput {
-            frame: None,
             stamp: "s5",
             integrity_hash: Some("hash5"),
             collected_at_ms: Some(17 * H),
@@ -1811,7 +1803,6 @@ fn series_index_is_equivalent_to_build_from_across_all_specs_and_edge_cases() {
             fetches: &[],
         },
         SeriesInput {
-            frame: None,
             stamp: "s6",
             integrity_hash: Some("hash6"),
             collected_at_ms: None,
@@ -1907,7 +1898,6 @@ fn uplink_speed_spec_gates_on_wire_up_and_positive_speed() {
         .iter()
         .enumerate()
         .map(|(i, r)| SeriesInput {
-            frame: None,
             stamp: "s",
             integrity_hash: None,
             collected_at_ms: Some((10 + i as u64) * H),
@@ -1950,7 +1940,6 @@ fn client_tx_retry_spec_gates_wired_rejects_non_finite_and_matches_index() {
         .iter()
         .enumerate()
         .map(|(i, r)| SeriesInput {
-            frame: None,
             stamp: "s",
             integrity_hash: None,
             collected_at_ms: Some((10 + i as u64) * H),
@@ -2012,7 +2001,6 @@ fn wan_latency_spec_reads_www_and_wan_with_extra_fallback_and_matches_index() {
         .iter()
         .enumerate()
         .map(|(i, r)| SeriesInput {
-            frame: None,
             stamp: "s",
             integrity_hash: None,
             collected_at_ms: Some((10 + i as u64) * H),

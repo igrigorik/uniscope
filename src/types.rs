@@ -33,7 +33,7 @@ pub fn now_unix_millis() -> Option<u64> {
 /// use uniscope::types::Dbm;
 /// let _ = Dbm::new(-41.0) + Dbm::new(-75.0); // no Add impl, on purpose (I3)
 /// ```
-#[derive(Debug, Clone, Copy, PartialEq, PartialOrd, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, PartialOrd)]
 pub struct Dbm(f64);
 
 impl Dbm {
@@ -56,7 +56,7 @@ impl std::ops::Sub for Dbm {
 /// negative) and `rssi` (conventionally signal-above-noise, positive dB) —
 /// typing the latter as `Dbm` silently inverts every threshold comparison
 /// (I3, Measured in the sta fixture: signal −41 / rssi 55 on the same row).
-#[derive(Debug, Clone, Copy, PartialEq, PartialOrd, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, PartialOrd)]
 pub struct Db(f64);
 
 impl Db {
@@ -71,7 +71,7 @@ impl Db {
 /// 0–100 scale as the vendor reports it. Deliberately NOT clamped: a value
 /// outside `[0, 100]` is evidence about the vendor, and clamping evidence is the
 /// same lie as defaulting it (rule 3 family).
-#[derive(Debug, Clone, Copy, PartialEq, PartialOrd, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, PartialOrd)]
 pub struct Percent(f64);
 
 impl Percent {
@@ -86,7 +86,7 @@ impl Percent {
 /// Link/PHY rate. The vendor wire unit is kbps (Measured: fixture tx rates
 /// run 5500…1080900); the constructor names the conversion so a bare kbps
 /// value cannot masquerade as Mbps.
-#[derive(Debug, Clone, Copy, PartialEq, PartialOrd, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, PartialOrd)]
 pub struct Mbps(f64);
 
 impl Mbps {
@@ -102,9 +102,7 @@ impl Mbps {
 /// else in this codebase. `stat/sta.assoc_time` is seconds (Measured:
 /// 1787412478 ≈ 2026, ten digits); parsing epoch milliseconds as seconds is
 /// an error class this project guards against, so the unit is a type.
-#[derive(
-    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, serde::Serialize, serde::Deserialize,
-)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub struct UnixSeconds(pub u64);
 
 /// Measurement window (I4). Every non-instantaneous metric declares how it

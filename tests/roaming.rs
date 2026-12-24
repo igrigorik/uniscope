@@ -54,7 +54,6 @@ fn inputs<'a>(samples: &'a [Map<String, Value>]) -> Vec<SeriesInput<'a>> {
         .iter()
         .enumerate()
         .map(|(i, responses)| SeriesInput {
-            frame: None,
             stamp: STAMPS[i],
             integrity_hash: Some(HASHES[i]),
             collected_at_ms: Some((i as u64 + 1) * HOUR_MS),
@@ -373,7 +372,6 @@ fn ap_signal_absences_stay_distinguishable_and_never_become_zero() {
 
     let no_clock = stations(vec![station(CLIENT, Some(AP_A), Some(-80.0), None)]);
     let no_clock_input = [SeriesInput {
-        frame: None,
         stamp: "clockless",
         integrity_hash: Some("hash"),
         collected_at_ms: None,
@@ -428,7 +426,6 @@ fn ap_signal_absences_stay_distinguishable_and_never_become_zero() {
         fetched_at_ms: Some(HOUR_MS),
     }];
     let failed_input = [SeriesInput {
-        frame: None,
         stamp: "failed",
         integrity_hash: Some("hash-failed"),
         collected_at_ms: Some(HOUR_MS),

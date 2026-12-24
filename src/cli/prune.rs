@@ -24,7 +24,7 @@ use uniscope::events::{
 use uniscope::log::{SiteLock, SnapshotMeta, SnapshotRef, SnapshotStore};
 use uniscope::quiet::{fmt_utc_ms, sanitize_terminal};
 
-use super::corpus::{LoadMode, load_many};
+use super::corpus::load_many;
 use super::diag;
 use super::{GlobalArgs, Progress, PruneArgs, SiteContext, parse_duration_ms};
 
@@ -446,7 +446,7 @@ pub(crate) fn run(args: PruneArgs, global: GlobalArgs) -> ExitCode {
             .collect();
         if !to_verify_refs.is_empty() {
             let progress = Progress::new("verifying snapshots", !args.json);
-            let results = load_many(&store, to_verify_refs, &progress, LoadMode::Full);
+            let results = load_many(&store, to_verify_refs, &progress);
             progress.finish();
             for (r, res) in results {
                 let fname = r

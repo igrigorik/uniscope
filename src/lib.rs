@@ -17,7 +17,6 @@ pub mod collect;
 pub mod diff;
 pub mod events;
 pub mod fields;
-pub mod frame;
 pub mod grade;
 pub mod history;
 pub mod log;
@@ -25,7 +24,6 @@ pub mod quiet;
 pub mod registry;
 pub mod ruleset;
 pub mod series;
-pub mod slim;
 pub mod transport;
 pub mod types;
 

@@ -45,22 +45,20 @@ pub(super) fn rule_roaming_alternate_ap(
     if all_subjects.is_empty() {
         let (mut failed, mut absent, mut empty, mut malformed, mut unidentified) = (0, 0, 0, 0, 0);
         for input in &clocked_history {
-            let shape = input.surface(spec.surface);
-            if !shape.present {
-                if input.fetches.iter().any(|fetch| {
+            match input.responses.get(spec.surface) {
+                None if input.fetches.iter().any(|fetch| {
                     fetch.endpoint == spec.surface
                         && matches!(fetch.outcome, crate::log::FetchOutcome::Failed { .. })
-                }) {
+                }) =>
+                {
                     failed += 1;
-                } else {
-                    absent += 1;
                 }
-            } else {
-                match shape.data_len {
+                None => absent += 1,
+                Some(body) => match body.get("data").and_then(Value::as_array) {
                     None => malformed += 1,
-                    Some(0) => empty += 1,
+                    Some(rows) if rows.is_empty() => empty += 1,
                     Some(_) => unidentified += 1,
-                }
+                },
             }
         }
         let reason = format!(

@@ -1666,7 +1666,6 @@ fn input<'a>(
     clock: Option<u64>,
 ) -> uniscope::series::SeriesInput<'a> {
     uniscope::series::SeriesInput {
-        frame: None,
         stamp,
         integrity_hash: None,
         collected_at_ms: clock,
@@ -1821,7 +1820,6 @@ fn rate_finding(samples: &[Map<String, Value>], rs: &Ruleset) -> Option<Finding>
         .iter()
         .enumerate()
         .map(|(i, r)| uniscope::series::SeriesInput {
-            frame: None,
             stamp: "s",
             integrity_hash: None,
             collected_at_ms: Some(NOW + i as u64 * HR),
@@ -1901,7 +1899,6 @@ fn too_few_samples_to_call_a_distribution_is_a_refusal() {
         .iter()
         .enumerate()
         .map(|(i, r)| uniscope::series::SeriesInput {
-            frame: None,
             stamp: "s",
             integrity_hash: None,
             collected_at_ms: Some(NOW + i as u64 * HR),
@@ -1929,7 +1926,6 @@ fn a_sampled_point_covers_no_interval() {
         .iter()
         .enumerate()
         .map(|(i, r)| uniscope::series::SeriesInput {
-            frame: None,
             stamp: "s",
             integrity_hash: None,
             collected_at_ms: Some(NOW + i as u64 * HR),
@@ -1996,7 +1992,6 @@ fn the_rule_catalog_matches_the_rules_that_actually_run() {
         .iter()
         .enumerate()
         .map(|(i, r)| uniscope::series::SeriesInput {
-            frame: None,
             stamp: "s",
             integrity_hash: None,
             collected_at_ms: Some(NOW + i as u64 * HR),
@@ -2040,7 +2035,6 @@ fn the_rule_catalog_matches_the_rules_that_actually_run() {
         .iter()
         .enumerate()
         .map(|(i, r)| uniscope::series::SeriesInput {
-            frame: None,
             stamp: "h",
             integrity_hash: None,
             collected_at_ms: Some(NOW + i as u64 * HR),
@@ -2100,7 +2094,6 @@ fn the_rule_catalog_matches_the_rules_that_actually_run() {
         .iter()
         .enumerate()
         .map(|(i, r)| uniscope::series::SeriesInput {
-            frame: None,
             stamp: "rf",
             integrity_hash: None,
             collected_at_ms: Some(NOW + i as u64 * HR),
@@ -2418,7 +2411,6 @@ fn sampled_rate_rule_never_mislables_samples_as_settled_buckets() {
         .iter()
         .enumerate()
         .map(|(i, r)| uniscope::series::SeriesInput {
-            frame: None,
             stamp: "s",
             integrity_hash: None,
             collected_at_ms: Some(NOW + i as u64 * 30_000),
@@ -2478,7 +2470,6 @@ fn clockless_newest_snapshot_does_not_blind_clocked_hourly_history() {
     let newest_clockless = Map::new();
     let history = [
         uniscope::series::SeriesInput {
-            frame: None,
             stamp: "2026-08-30T00-00-00Z",
             integrity_hash: None,
             collected_at_ms: Some(NOW),
@@ -2486,7 +2477,6 @@ fn clockless_newest_snapshot_does_not_blind_clocked_hourly_history() {
             fetches: &[],
         },
         uniscope::series::SeriesInput {
-            frame: None,
             stamp: "clock-unavailable",
             integrity_hash: None,
             collected_at_ms: None,
@@ -2715,7 +2705,6 @@ fn ap_health_port_speed_renegotiated_acceptance_and_down_port_controls() {
         .iter()
         .enumerate()
         .map(|(i, r)| uniscope::series::SeriesInput {
-            frame: None,
             stamp: if i == 0 { "s1" } else { "s2" },
             integrity_hash: None,
             collected_at_ms: Some(NOW + i as u64 * HR),
@@ -2748,7 +2737,6 @@ fn ap_health_port_speed_renegotiated_acceptance_and_down_port_controls() {
             .iter()
             .enumerate()
             .map(|(i, r)| uniscope::series::SeriesInput {
-                frame: None,
                 stamp: "s",
                 integrity_hash: None,
                 collected_at_ms: Some(NOW + i as u64 * HR),
@@ -2771,7 +2759,6 @@ fn ap_health_port_speed_renegotiated_acceptance_and_down_port_controls() {
         .iter()
         .enumerate()
         .map(|(i, r)| uniscope::series::SeriesInput {
-            frame: None,
             stamp: "s",
             integrity_hash: None,
             collected_at_ms: Some(NOW + i as u64 * HR),
@@ -2830,7 +2817,6 @@ fn ap_health_port_speed_renegotiated_acceptance_and_down_port_controls() {
             .iter()
             .enumerate()
             .map(|(i, r)| uniscope::series::SeriesInput {
-                frame: None,
                 stamp: "s",
                 integrity_hash: None,
                 collected_at_ms: Some(NOW + i as u64 * HR),
@@ -2865,7 +2851,6 @@ fn ap_health_port_speed_renegotiated_acceptance_and_down_port_controls() {
         .iter()
         .enumerate()
         .map(|(i, r)| uniscope::series::SeriesInput {
-            frame: None,
             stamp: "s",
             integrity_hash: None,
             collected_at_ms: Some(NOW + i as u64 * HR),
@@ -2904,7 +2889,6 @@ fn ap_health_port_speed_renegotiated_acceptance_and_down_port_controls() {
         .iter()
         .enumerate()
         .map(|(i, r)| uniscope::series::SeriesInput {
-            frame: None,
             stamp: "s",
             integrity_hash: None,
             collected_at_ms: Some(NOW + i as u64 * HR),
@@ -2952,7 +2936,6 @@ fn ap_health_cpu_elevated_above_baseline_self_relative_and_threshold_overlay() {
             .iter()
             .enumerate()
             .map(|(i, r)| uniscope::series::SeriesInput {
-                frame: None,
                 stamp: "s",
                 integrity_hash: None,
                 collected_at_ms: Some(NOW + i as u64 * HR),
@@ -3102,7 +3085,6 @@ fn ap_health_device_reboot_observed_severity_and_monotonic_control() {
             .iter()
             .enumerate()
             .map(|(i, r)| uniscope::series::SeriesInput {
-                frame: None,
                 stamp: "s",
                 integrity_hash: None,
                 collected_at_ms: Some(NOW + i as u64 * HR),
@@ -3182,7 +3164,6 @@ fn ap_health_device_reboot_observed_severity_and_monotonic_control() {
             .iter()
             .enumerate()
             .map(|(i, r)| uniscope::series::SeriesInput {
-                frame: None,
                 stamp: "s",
                 integrity_hash: None,
                 collected_at_ms: Some(NOW + i as u64 * HR),
@@ -3250,7 +3231,6 @@ fn ap_health_device_reboot_observed_severity_and_monotonic_control() {
         .iter()
         .enumerate()
         .map(|(i, r)| uniscope::series::SeriesInput {
-            frame: None,
             stamp: "s",
             integrity_hash: None,
             collected_at_ms: Some(NOW + i as u64 * HR),
@@ -3313,7 +3293,6 @@ fn wired_only_clients_are_excluded_from_wireless_sta_indeterminates() {
     );
     let inputs = [
         uniscope::series::SeriesInput {
-            frame: None,
             stamp: "s1",
             integrity_hash: None,
             collected_at_ms: Some(NOW),
@@ -3321,7 +3300,6 @@ fn wired_only_clients_are_excluded_from_wireless_sta_indeterminates() {
             fetches: &[],
         },
         uniscope::series::SeriesInput {
-            frame: None,
             stamp: "s2",
             integrity_hash: None,
             collected_at_ms: Some(NOW + HR),
@@ -3363,7 +3341,6 @@ fn wired_only_clients_are_excluded_from_wireless_sta_indeterminates() {
     let mut long_inputs = vec![inputs[0], inputs[1]];
     for step in 2..10u64 {
         long_inputs.push(uniscope::series::SeriesInput {
-            frame: None,
             stamp: "s_steady",
             integrity_hash: None,
             collected_at_ms: Some(NOW + step * HR),
@@ -3410,7 +3387,6 @@ fn wired_only_clients_are_excluded_from_wireless_sta_indeterminates() {
     );
     let no_rate_inputs: Vec<_> = (0..8u64)
         .map(|step| uniscope::series::SeriesInput {
-            frame: None,
             stamp: "s_norate",
             integrity_hash: None,
             collected_at_ms: Some(NOW + step * HR),
@@ -4054,7 +4030,6 @@ fn airtime_not_self_sustained_acceptance_decomposition_i6a_and_threshold_overlay
             .iter()
             .enumerate()
             .map(|(i, r)| uniscope::series::SeriesInput {
-                frame: None,
                 stamp: "s",
                 integrity_hash: None,
                 collected_at_ms: Some(NOW + i as u64 * HR),
@@ -4373,7 +4348,6 @@ fn run_vap_snapshots(snapshots: &[(u64, String, Vec<Value>)]) -> uniscope::check
         .iter()
         .zip(snapshots)
         .map(|(r, (at_ms, stamp, _))| uniscope::series::SeriesInput {
-            frame: None,
             stamp,
             integrity_hash: None,
             collected_at_ms: Some(*at_ms),
@@ -4760,7 +4734,6 @@ fn vap_anomalies_persistent_acceptance_sentinel_exclusion_and_controls() {
             .iter()
             .enumerate()
             .map(|(i, r)| uniscope::series::SeriesInput {
-                frame: None,
                 stamp: "v",
                 integrity_hash: None,
                 collected_at_ms: Some(NOW + i as u64 * HR),
@@ -5047,7 +5020,6 @@ fn vap_anomalies_persistent_acceptance_sentinel_exclusion_and_controls() {
             .iter()
             .enumerate()
             .map(|(i, r)| uniscope::series::SeriesInput {
-                frame: None,
                 stamp: "v",
                 integrity_hash: None,
                 collected_at_ms: Some(NOW + i as u64 * HR),
@@ -5405,7 +5377,6 @@ fn airtime_not_self_sustained_deduplicates_cotemporal_snapshots_and_drops_confli
         .iter()
         .enumerate()
         .map(|(i, r)| uniscope::series::SeriesInput {
-            frame: None,
             stamp: stamps[i],
             integrity_hash: None,
             collected_at_ms: Some(NOW),
@@ -5448,7 +5419,6 @@ fn airtime_not_self_sustained_deduplicates_cotemporal_snapshots_and_drops_confli
     let mixed_inputs: Vec<_> = mixed_snaps
         .iter()
         .map(|(ts, stamp, r)| uniscope::series::SeriesInput {
-            frame: None,
             stamp,
             integrity_hash: None,
             collected_at_ms: Some(*ts),
@@ -5481,7 +5451,6 @@ fn airtime_not_self_sustained_deduplicates_cotemporal_snapshots_and_drops_confli
     let below_inputs: Vec<_> = below_log
         .iter()
         .map(|(ts, stamp, r)| uniscope::series::SeriesInput {
-            frame: None,
             stamp,
             integrity_hash: None,
             collected_at_ms: Some(*ts),
@@ -5527,7 +5496,6 @@ fn port_speed_renegotiated_deduplicates_cotemporal_and_drops_conflicts() {
     let dup_inputs: Vec<_> = dup
         .iter()
         .map(|(ts, stamp, r)| uniscope::series::SeriesInput {
-            frame: None,
             stamp,
             integrity_hash: None,
             collected_at_ms: Some(*ts),
@@ -5560,7 +5528,6 @@ fn port_speed_renegotiated_deduplicates_cotemporal_and_drops_conflicts() {
     let conflict_inputs: Vec<_> = conflict
         .iter()
         .map(|(ts, stamp, r)| uniscope::series::SeriesInput {
-            frame: None,
             stamp,
             integrity_hash: None,
             collected_at_ms: Some(*ts),
@@ -5618,7 +5585,6 @@ fn device_reboot_observed_drops_cotemporal_uptime_conflicts_without_fake_reboot(
     let inputs: Vec<_> = log
         .iter()
         .map(|(ts, stamp, r)| uniscope::series::SeriesInput {
-            frame: None,
             stamp,
             integrity_hash: None,
             collected_at_ms: Some(*ts),
@@ -5655,7 +5621,6 @@ fn device_reboot_observed_drops_cotemporal_uptime_conflicts_without_fake_reboot(
     let only_inputs: Vec<_> = only_conflict
         .iter()
         .map(|(ts, stamp, r)| uniscope::series::SeriesInput {
-            frame: None,
             stamp,
             integrity_hash: None,
             collected_at_ms: Some(*ts),
@@ -5773,7 +5738,6 @@ fn ap_health_per_entity_indeterminate_for_undersampled_siblings() {
         .iter()
         .enumerate()
         .map(|(i, r)| uniscope::series::SeriesInput {
-            frame: None,
             stamp: "s",
             integrity_hash: None,
             collected_at_ms: Some(NOW + i as u64 * HR),
@@ -7426,7 +7390,6 @@ fn radio_tx_retry_sustained_info_low_cotemporal_dedupe_and_indeterminate() {
         .iter()
         .enumerate()
         .map(|(i, r)| uniscope::series::SeriesInput {
-            frame: None,
             stamp: "s",
             integrity_hash: None,
             collected_at_ms: Some(NOW + i as u64 * HR),
@@ -7455,7 +7418,6 @@ fn radio_tx_retry_sustained_info_low_cotemporal_dedupe_and_indeterminate() {
         .iter()
         .enumerate()
         .map(|(i, r)| uniscope::series::SeriesInput {
-            frame: None,
             stamp: "dup",
             integrity_hash: None,
             collected_at_ms: Some(NOW + (i as u64 / 2) * HR),
@@ -8556,7 +8518,6 @@ fn client_tx_retry_sustained_cotemporal_dedupe_wired_exclusion_and_weak_fixed_ap
         .iter()
         .enumerate()
         .map(|(i, r)| uniscope::series::SeriesInput {
-            frame: None,
             stamp: "s",
             integrity_hash: None,
             collected_at_ms: Some(NOW + i as u64 * HR),
@@ -8626,7 +8587,6 @@ fn client_tx_retry_sustained_cotemporal_dedupe_wired_exclusion_and_weak_fixed_ap
         .iter()
         .enumerate()
         .map(|(i, r)| uniscope::series::SeriesInput {
-            frame: None,
             stamp: "dup",
             integrity_hash: None,
             collected_at_ms: Some(NOW + (i as u64 / 2) * HR),
@@ -8732,7 +8692,6 @@ fn port_errors_or_flaps_climbing_acceptance_reboot_skip_and_indeterminate() {
 
     let inputs = vec![
         uniscope::series::SeriesInput {
-            frame: None,
             stamp: "s0",
             integrity_hash: None,
             collected_at_ms: Some(NOW),
@@ -8740,7 +8699,6 @@ fn port_errors_or_flaps_climbing_acceptance_reboot_skip_and_indeterminate() {
             fetches: &[],
         },
         uniscope::series::SeriesInput {
-            frame: None,
             stamp: "s1",
             integrity_hash: None,
             collected_at_ms: Some(NOW + HR),
@@ -8748,7 +8706,6 @@ fn port_errors_or_flaps_climbing_acceptance_reboot_skip_and_indeterminate() {
             fetches: &[],
         },
         uniscope::series::SeriesInput {
-            frame: None,
             stamp: "s2",
             integrity_hash: None,
             collected_at_ms: Some(NOW + 2 * HR),
@@ -8823,7 +8780,6 @@ fn port_errors_or_flaps_climbing_acceptance_reboot_skip_and_indeterminate() {
     }]));
     let abs_inputs = vec![
         uniscope::series::SeriesInput {
-            frame: None,
             stamp: "a0",
             integrity_hash: None,
             collected_at_ms: Some(NOW),
@@ -8831,7 +8787,6 @@ fn port_errors_or_flaps_climbing_acceptance_reboot_skip_and_indeterminate() {
             fetches: &[],
         },
         uniscope::series::SeriesInput {
-            frame: None,
             stamp: "a1",
             integrity_hash: None,
             collected_at_ms: Some(NOW + HR),
@@ -9100,7 +9055,6 @@ fn mesh_backhaul_degraded_and_mesh_flap_events_controls_and_indeterminate() {
     );
     let inputs = vec![
         uniscope::series::SeriesInput {
-            frame: None,
             stamp: "s0",
             integrity_hash: None,
             collected_at_ms: Some(NOW),
@@ -9108,7 +9062,6 @@ fn mesh_backhaul_degraded_and_mesh_flap_events_controls_and_indeterminate() {
             fetches: &[],
         },
         uniscope::series::SeriesInput {
-            frame: None,
             stamp: "s1",
             integrity_hash: None,
             collected_at_ms: Some(NOW + HR),
@@ -9249,7 +9202,6 @@ fn mesh_backhaul_degraded_and_mesh_flap_events_controls_and_indeterminate() {
     );
     let blip_inputs = vec![
         uniscope::series::SeriesInput {
-            frame: None,
             stamp: "b0a",
             integrity_hash: None,
             collected_at_ms: Some(NOW),
@@ -9257,7 +9209,6 @@ fn mesh_backhaul_degraded_and_mesh_flap_events_controls_and_indeterminate() {
             fetches: &[],
         },
         uniscope::series::SeriesInput {
-            frame: None,
             stamp: "b0b",
             integrity_hash: None,
             collected_at_ms: Some(NOW),
@@ -9265,7 +9216,6 @@ fn mesh_backhaul_degraded_and_mesh_flap_events_controls_and_indeterminate() {
             fetches: &[],
         },
         uniscope::series::SeriesInput {
-            frame: None,
             stamp: "b1",
             integrity_hash: None,
             collected_at_ms: Some(NOW + HR),
@@ -9273,7 +9223,6 @@ fn mesh_backhaul_degraded_and_mesh_flap_events_controls_and_indeterminate() {
             fetches: &[],
         },
         uniscope::series::SeriesInput {
-            frame: None,
             stamp: "b2",
             integrity_hash: None,
             collected_at_ms: Some(NOW + 2 * HR),
@@ -9281,7 +9230,6 @@ fn mesh_backhaul_degraded_and_mesh_flap_events_controls_and_indeterminate() {
             fetches: &[],
         },
         uniscope::series::SeriesInput {
-            frame: None,
             stamp: "b3",
             integrity_hash: None,
             collected_at_ms: Some(NOW + 3 * HR),
@@ -9556,7 +9504,6 @@ fn device_temperature_elevated_absolute_self_relative_jump_and_indeterminate() {
         .iter()
         .enumerate()
         .map(|(i, r)| uniscope::series::SeriesInput {
-            frame: None,
             stamp: "t",
             integrity_hash: None,
             collected_at_ms: Some(NOW + i as u64 * HR),
@@ -9726,7 +9673,6 @@ fn wan_health_degraded_and_wan_event_health_controls_and_indeterminate() {
     let c2 = health_snap("ok", 99.95, 60.0, 2, 0); // +2 drops (< 3), 1 spike at 60 ms (< 2x)
     let clean_inputs = vec![
         uniscope::series::SeriesInput {
-            frame: None,
             stamp: "c0",
             integrity_hash: None,
             collected_at_ms: Some(NOW),
@@ -9734,7 +9680,6 @@ fn wan_health_degraded_and_wan_event_health_controls_and_indeterminate() {
             fetches: &[],
         },
         uniscope::series::SeriesInput {
-            frame: None,
             stamp: "c1",
             integrity_hash: None,
             collected_at_ms: Some(NOW + HR),
@@ -9742,7 +9687,6 @@ fn wan_health_degraded_and_wan_event_health_controls_and_indeterminate() {
             fetches: &[],
         },
         uniscope::series::SeriesInput {
-            frame: None,
             stamp: "c2",
             integrity_hash: None,
             collected_at_ms: Some(NOW + 2 * HR),
@@ -9793,7 +9737,6 @@ fn wan_health_degraded_and_wan_event_health_controls_and_indeterminate() {
     let l2 = health_snap("ok", 100.0, 55.0, 0, 0);
     let lat_inputs = vec![
         uniscope::series::SeriesInput {
-            frame: None,
             stamp: "l0",
             integrity_hash: None,
             collected_at_ms: Some(NOW),
@@ -9801,7 +9744,6 @@ fn wan_health_degraded_and_wan_event_health_controls_and_indeterminate() {
             fetches: &[],
         },
         uniscope::series::SeriesInput {
-            frame: None,
             stamp: "l1",
             integrity_hash: None,
             collected_at_ms: Some(NOW + HR),
@@ -9809,7 +9751,6 @@ fn wan_health_degraded_and_wan_event_health_controls_and_indeterminate() {
             fetches: &[],
         },
         uniscope::series::SeriesInput {
-            frame: None,
             stamp: "l2",
             integrity_hash: None,
             collected_at_ms: Some(NOW + 2 * HR),
@@ -9834,7 +9775,6 @@ fn wan_health_degraded_and_wan_event_health_controls_and_indeterminate() {
     let l_norm = health_snap("ok", 100.0, 15.0, 0, 0);
     let ancient_lat_inputs = vec![
         uniscope::series::SeriesInput {
-            frame: None,
             stamp: "l0",
             integrity_hash: None,
             collected_at_ms: Some(NOW),
@@ -9842,7 +9782,6 @@ fn wan_health_degraded_and_wan_event_health_controls_and_indeterminate() {
             fetches: &[],
         },
         uniscope::series::SeriesInput {
-            frame: None,
             stamp: "l1",
             integrity_hash: None,
             collected_at_ms: Some(NOW + HR),
@@ -9850,7 +9789,6 @@ fn wan_health_degraded_and_wan_event_health_controls_and_indeterminate() {
             fetches: &[],
         },
         uniscope::series::SeriesInput {
-            frame: None,
             stamp: "l2",
             integrity_hash: None,
             collected_at_ms: Some(NOW + 2 * HR),
@@ -9858,7 +9796,6 @@ fn wan_health_degraded_and_wan_event_health_controls_and_indeterminate() {
             fetches: &[],
         },
         uniscope::series::SeriesInput {
-            frame: None,
             stamp: "l3",
             integrity_hash: None,
             collected_at_ms: Some(NOW + 3 * HR),
@@ -9882,7 +9819,6 @@ fn wan_health_degraded_and_wan_event_health_controls_and_indeterminate() {
     empty_health_snap.insert("stat_health".to_string(), json!({"data": []}));
     let missing_newest_inputs = vec![
         uniscope::series::SeriesInput {
-            frame: None,
             stamp: "old-ok",
             integrity_hash: None,
             collected_at_ms: Some(NOW),
@@ -9890,7 +9826,6 @@ fn wan_health_degraded_and_wan_event_health_controls_and_indeterminate() {
             fetches: &[],
         },
         uniscope::series::SeriesInput {
-            frame: None,
             stamp: "newest-empty",
             integrity_hash: None,
             collected_at_ms: Some(NOW + HR),
@@ -9926,7 +9861,6 @@ fn wan_health_degraded_and_wan_event_health_controls_and_indeterminate() {
     let d1 = health_snap("ok", 100.0, 15.0, 13, 0);
     let drops_inputs = vec![
         uniscope::series::SeriesInput {
-            frame: None,
             stamp: "d0",
             integrity_hash: None,
             collected_at_ms: Some(NOW),
@@ -9934,7 +9868,6 @@ fn wan_health_degraded_and_wan_event_health_controls_and_indeterminate() {
             fetches: &[],
         },
         uniscope::series::SeriesInput {
-            frame: None,
             stamp: "d1",
             integrity_hash: None,
             collected_at_ms: Some(NOW + HR),
@@ -10089,7 +10022,6 @@ fn unifi_11x_dead_hourly_surface_rule_3a_disclosure_in_indeterminate_and_finding
     let e2 = empty_hourly_resp();
     let three_empty = vec![
         uniscope::series::SeriesInput {
-            frame: None,
             stamp: "e0",
             integrity_hash: None,
             collected_at_ms: Some(NOW),
@@ -10097,7 +10029,6 @@ fn unifi_11x_dead_hourly_surface_rule_3a_disclosure_in_indeterminate_and_finding
             fetches: &empty_hourly_fetches,
         },
         uniscope::series::SeriesInput {
-            frame: None,
             stamp: "e1",
             integrity_hash: None,
             collected_at_ms: Some(NOW + HR),
@@ -10105,7 +10036,6 @@ fn unifi_11x_dead_hourly_surface_rule_3a_disclosure_in_indeterminate_and_finding
             fetches: &empty_hourly_fetches,
         },
         uniscope::series::SeriesInput {
-            frame: None,
             stamp: "e2",
             integrity_hash: None,
             collected_at_ms: Some(NOW + 2 * HR),
@@ -10193,7 +10123,6 @@ fn unifi_11x_dead_hourly_surface_rule_3a_disclosure_in_indeterminate_and_finding
     older_resp.insert("report_hourly_user".to_string(), json!({"data": user_rows}));
 
     let mut with_older = vec![uniscope::series::SeriesInput {
-        frame: None,
         stamp: "older",
         integrity_hash: None,
         collected_at_ms: Some(NOW - HR),
@@ -10251,7 +10180,6 @@ fn unifi_11x_dead_hourly_surface_rule_3a_disclosure_in_indeterminate_and_finding
     let (i0, i1, i2) = (idle_resp(), idle_resp(), idle_resp());
     let three_idle = vec![
         uniscope::series::SeriesInput {
-            frame: None,
             stamp: "i0",
             integrity_hash: None,
             collected_at_ms: Some(NOW),
@@ -10259,7 +10187,6 @@ fn unifi_11x_dead_hourly_surface_rule_3a_disclosure_in_indeterminate_and_finding
             fetches: &empty_hourly_fetches,
         },
         uniscope::series::SeriesInput {
-            frame: None,
             stamp: "i1",
             integrity_hash: None,
             collected_at_ms: Some(NOW + HR),
@@ -10267,7 +10194,6 @@ fn unifi_11x_dead_hourly_surface_rule_3a_disclosure_in_indeterminate_and_finding
             fetches: &empty_hourly_fetches,
         },
         uniscope::series::SeriesInput {
-            frame: None,
             stamp: "i2",
             integrity_hash: None,
             collected_at_ms: Some(NOW + 2 * HR),
@@ -10322,7 +10248,6 @@ fn unifi_11x_dead_hourly_surface_rule_3a_disclosure_in_indeterminate_and_finding
     let (bp0, bp1) = (blank_port_snap(), blank_port_snap());
     let bp_inputs = [
         uniscope::series::SeriesInput {
-            frame: None,
             stamp: "bp0",
             integrity_hash: None,
             collected_at_ms: Some(NOW),
@@ -10330,7 +10255,6 @@ fn unifi_11x_dead_hourly_surface_rule_3a_disclosure_in_indeterminate_and_finding
             fetches: &[],
         },
         uniscope::series::SeriesInput {
-            frame: None,
             stamp: "bp1",
             integrity_hash: None,
             collected_at_ms: Some(NOW + HR),

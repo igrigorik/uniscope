@@ -321,162 +321,15 @@ fn controller_version_observation_runs(
     runs
 }
 
-/// Key under which [`reduce_to_projection`] leaves a snapshot's projection id.
-const PROJECTION_KEY: &str = "__projection";
-
-/// Config projections held compressed and shared by content. A projection is
-/// tens of megabytes parsed and tens of kilobytes compressed, and `build`
-/// only ever looks at a few at a time (adjacent pairs, and the occasional
-/// earlier one when a carrier returns), so a long history stays small and
-/// the one being worked on is decoded on demand.
-#[derive(Default)]
-pub struct ProjectionInterner {
-    by_digest: std::sync::Mutex<std::collections::HashMap<String, std::sync::Arc<Vec<u8>>>>,
-}
-
-impl ProjectionInterner {
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    fn intern(&self, projection: &Value) -> String {
-        use sha2::{Digest, Sha256};
-        let bytes = serde_json::to_vec(projection).unwrap_or_default();
-        let digest: String = Sha256::digest(&bytes)
-            .iter()
-            .map(|b| format!("{b:02x}"))
-            .collect();
-        let mut map = self.by_digest.lock().expect("interner lock");
-        if !map.contains_key(&digest) {
-            let packed = zstd::encode_all(&bytes[..], 3).unwrap_or_default();
-            map.insert(digest.clone(), std::sync::Arc::new(packed));
-        }
-        digest
-    }
-
-    fn get(&self, digest: &str) -> Option<std::sync::Arc<Value>> {
-        let packed = self
-            .by_digest
-            .lock()
-            .expect("interner lock")
-            .get(digest)
-            .cloned()?;
-        let bytes = zstd::decode_all(&packed[..]).ok()?;
-        serde_json::from_slice(&bytes).ok().map(std::sync::Arc::new)
-    }
-}
-
-/// Replace a snapshot's raw responses with what [`build_interned`] reads from
-/// them: its config projection (computed once, here, and shared through
-/// `interner`) and `get_setting`, whose wrapper metadata the diff notes
-/// consult. The result of building a history is the same as from the original.
-pub fn reduce_to_projection(
-    snapshot: &mut Snapshot,
-    ruleset: &Ruleset,
-    interner: &ProjectionInterner,
-) {
-    if snapshot.responses.contains_key(PROJECTION_KEY) {
-        return; // already reduced
-    }
-    let digest = interner.intern(&config_projection(&snapshot.responses, ruleset));
-    let mut kept = serde_json::Map::new();
-    if let Some(settings) = snapshot.responses.remove("get_setting") {
-        kept.insert("get_setting".to_string(), settings);
-    }
-    kept.insert(PROJECTION_KEY.to_string(), Value::String(digest));
-    snapshot.responses = kept;
-}
-
-/// The config projection of each snapshot, in input order: computed up front,
-/// or fetched on demand (and cached for a few at a time) when the snapshots
-/// were reduced with a [`ProjectionInterner`].
-struct Projections<'a> {
-    eager: Vec<std::sync::Arc<Value>>,
-    digests: Vec<String>,
-    interner: Option<&'a ProjectionInterner>,
-    cache: std::cell::RefCell<Vec<(usize, std::sync::Arc<Value>)>>,
-}
-
-impl<'a> Projections<'a> {
-    fn new(
-        snapshots: &[(u64, Snapshot)],
-        ruleset: &Ruleset,
-        interner: Option<&'a ProjectionInterner>,
-    ) -> Self {
-        let digests: Vec<String> = snapshots
-            .iter()
-            .filter_map(|(_, s)| match s.responses.get(PROJECTION_KEY) {
-                Some(Value::String(d)) => Some(d.clone()),
-                _ => None,
-            })
-            .collect();
-        if let Some(interner) = interner
-            && digests.len() == snapshots.len()
-        {
-            return Projections {
-                eager: Vec::new(),
-                digests,
-                interner: Some(interner),
-                cache: Default::default(),
-            };
-        }
-        Projections {
-            eager: project_all_parallel(snapshots, ruleset),
-            digests: Vec::new(),
-            interner: None,
-            cache: Default::default(),
-        }
-    }
-
-    fn len(&self) -> usize {
-        if self.interner.is_some() {
-            self.digests.len()
-        } else {
-            self.eager.len()
-        }
-    }
-
-    fn same(&self, i: usize, j: usize) -> bool {
-        match self.interner {
-            Some(_) => self.digests[i] == self.digests[j],
-            None => {
-                std::sync::Arc::ptr_eq(&self.eager[i], &self.eager[j])
-                    || *self.eager[i] == *self.eager[j]
-            }
-        }
-    }
-
-    fn get(&self, i: usize) -> std::sync::Arc<Value> {
-        let Some(interner) = self.interner else {
-            return self.eager[i].clone();
-        };
-        let mut cache = self.cache.borrow_mut();
-        if let Some((_, hit)) = cache.iter().find(|(k, _)| *k == i) {
-            return hit.clone();
-        }
-        let value = interner
-            .get(&self.digests[i])
-            .unwrap_or_else(|| std::sync::Arc::new(Value::Null));
-        cache.push((i, value.clone()));
-        if cache.len() > 4 {
-            cache.remove(0);
-        }
-        value
-    }
-}
-
 /// Compute `config_projection` across `snapshots` in parallel using bounded
 /// scoped worker threads while preserving exact input order.
-fn project_all_parallel(
-    snapshots: &[(u64, Snapshot)],
-    ruleset: &Ruleset,
-) -> Vec<std::sync::Arc<Value>> {
+fn project_all_parallel(snapshots: &[(u64, Snapshot)], ruleset: &Ruleset) -> Vec<Value> {
     const MAX_PROJ_WORKERS: usize = 8;
     let total = snapshots.len();
     if total <= 1 {
         return snapshots
             .iter()
-            .map(|(_, s)| std::sync::Arc::new(config_projection(&s.responses, ruleset)))
+            .map(|(_, s)| config_projection(&s.responses, ruleset))
             .collect();
     }
     let workers = std::thread::available_parallelism()
@@ -485,7 +338,7 @@ fn project_all_parallel(
         .min(MAX_PROJ_WORKERS)
         .min(total);
     let next_idx = AtomicUsize::new(0);
-    let mut slots: Vec<Option<std::sync::Arc<Value>>> = (0..total).map(|_| None).collect();
+    let mut slots: Vec<Option<Value>> = (0..total).map(|_| None).collect();
 
     std::thread::scope(|scope| {
         let handles: Vec<_> = (0..workers)
@@ -497,10 +350,7 @@ fn project_all_parallel(
                         let Some((_, snap)) = snapshots.get(i) else {
                             break;
                         };
-                        local.push((
-                            i,
-                            std::sync::Arc::new(config_projection(&snap.responses, ruleset)),
-                        ));
+                        local.push((i, config_projection(&snap.responses, ruleset)));
                     }
                     local
                 })
@@ -524,17 +374,9 @@ fn project_all_parallel(
 /// with its own clock; a snapshot without one cannot be placed on the axis and
 /// is the caller's problem to reject.
 pub fn build(snapshots: &[(u64, Snapshot)], ruleset: &Ruleset) -> History {
-    build_interned(snapshots, ruleset, None)
-}
-
-/// [`build`] over snapshots reduced by [`reduce_to_projection`] with `interner`.
-pub fn build_interned(
-    snapshots: &[(u64, Snapshot)],
-    ruleset: &Ruleset,
-    interner: Option<&ProjectionInterner>,
-) -> History {
     struct RunState {
         rep_index: usize,
+        watched: Vec<WatchedAddress>,
         surfaces: BTreeSet<String>,
         carriers: BTreeSet<CarrierKey>,
         comparable_ids: Vec<usize>,
@@ -552,7 +394,7 @@ pub fn build_interned(
     let mut notes: Vec<String> = Vec::new();
 
     // 1. Project every snapshot in parallel across bounded std threads.
-    let projections = Projections::new(snapshots, ruleset, interner);
+    let projections = project_all_parallel(snapshots, ruleset);
 
     // 2. Collapse consecutive identical projections into shared `RunState`s.
     //    On real multi-month logs >98% of adjacent snapshots carry identical
@@ -560,29 +402,19 @@ pub fn build_interned(
     //    `comparable_key_ids` run ~10-30x instead of thousands of times while
     //    preserving exact chronological `labels` overwrite order.
     let mut run_states: Vec<RunState> = Vec::new();
-    // The finite address vocabulary, collected as each distinct state is
-    // seen (a state's own addresses are not kept: with every snapshot distinct
-    // that would be tens of thousands of addresses per snapshot).
-    let mut labels: BTreeMap<AddressKey, String> = BTreeMap::new();
     let mut snap_state_id: Vec<usize> = Vec::with_capacity(snapshots.len());
-    for i in 0..projections.len() {
-        let same_as_prev = i > 0 && projections.same(i - 1, i);
+    for (i, proj) in projections.iter().enumerate() {
+        let same_as_prev = i > 0 && projections[i - 1] == *proj;
         if same_as_prev {
             snap_state_id.push(run_states.len() - 1);
         } else {
-            let proj = projections.get(i);
-            let watched = watched_addresses(&proj, ruleset);
-            let surfaces = surface_keys(&proj);
+            let watched = watched_addresses(proj, ruleset);
+            let surfaces = surface_keys(proj);
             let carriers = carrier_keys(&watched);
-            for (surface, entity, entity_key, path) in &watched {
-                labels.insert(
-                    (surface.clone(), entity_key.clone(), path.clone()),
-                    format_address(surface, entity.as_deref(), path),
-                );
-            }
             snap_state_id.push(run_states.len());
             run_states.push(RunState {
                 rep_index: i,
+                watched,
                 surfaces,
                 carriers,
                 comparable_ids: Vec::new(),
@@ -594,6 +426,15 @@ pub fn build_interned(
     // 3. Discover the finite address vocabulary and intern keys to `0..num_keys`
     //    so per-snapshot `runs` and `coverage` updates index flat `Vec`s in O(1)
     //    with zero String cloning.
+    let mut labels: BTreeMap<AddressKey, String> = BTreeMap::new();
+    for state in &run_states {
+        for (surface, entity, entity_key, path) in &state.watched {
+            labels.insert(
+                (surface.clone(), entity_key.clone(), path.clone()),
+                format_address(surface, entity.as_deref(), path),
+            );
+        }
+    }
     let all_keys: Vec<AddressKey> = labels.keys().cloned().collect();
     let key_to_id: HashMap<AddressKey, usize> = all_keys
         .iter()
@@ -644,8 +485,8 @@ pub fn build_interned(
             }
             let state = &mut run_states[curr_state_id];
             if !state.self_notes_emitted {
-                let rep_proj = projections.get(state.rep_index);
-                let (self_changes, self_notes) = diff_projections(&rep_proj, &rep_proj, ruleset);
+                let rep_proj = &projections[state.rep_index];
+                let (self_changes, self_notes) = diff_projections(rep_proj, rep_proj, ruleset);
                 debug_assert!(self_changes.is_empty());
                 for note in self_notes {
                     if !notes.contains(&note) {
@@ -708,9 +549,9 @@ pub fn build_interned(
         for (previous_index, (surfaces, carriers)) in returning {
             let (bridged, bridge_notes) = diff_snapshots_with_projections(
                 &snapshots[previous_index].1,
-                &projections.get(previous_index),
+                &projections[previous_index],
                 b,
-                &projections.get(current_index),
+                &projections[current_index],
                 ruleset,
             );
             for note in bridge_notes {
@@ -754,9 +595,9 @@ pub fn build_interned(
 
         let (changes, pair_notes) = diff_snapshots_with_projections(
             a,
-            &projections.get(pair_index),
+            &projections[pair_index],
             b,
-            &projections.get(current_index),
+            &projections[current_index],
             ruleset,
         );
         for note in pair_notes {

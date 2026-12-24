@@ -107,8 +107,7 @@ pub(crate) fn run(args: SeriesArgs, global: GlobalArgs) -> ExitCode {
         Ok(ctx) => ctx,
         Err(code) => return code,
     };
-    let frames = uniscope::frame::FrameStore::with_scope(uniscope::frame::Scope::Metric(spec.name));
-    let corpus = match SnapshotCorpus::load_framed(&data_dir, &site, !args.json, &frames) {
+    let corpus = match SnapshotCorpus::load(&data_dir, &site, !args.json) {
         Ok(c) => c,
         Err(e) => {
             diag!("uniscope: {e}");
@@ -172,13 +171,10 @@ pub(crate) fn run(args: SeriesArgs, global: GlobalArgs) -> ExitCode {
         }
     };
 
-    let frame_arcs: Vec<Option<std::sync::Arc<uniscope::frame::HistoryFrame>>> =
-        refs.iter().map(|r| frames.get(&r.integrity_hash)).collect();
     let inputs: Vec<uniscope::series::SeriesInput> = refs
         .iter()
         .zip(loaded.iter())
-        .zip(&frame_arcs)
-        .map(|((r, s), f)| uniscope::series::SeriesInput::of_framed(r, s, f.as_deref()))
+        .map(|(r, s)| uniscope::series::SeriesInput::of(r, s))
         .collect();
     let index = uniscope::series::SeriesIndex::new(&inputs, spec);
     let subjects: Vec<String> = index.subjects().into_iter().map(str::to_string).collect();

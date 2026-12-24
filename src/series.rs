@@ -222,7 +222,7 @@ pub struct Series {
 /// must expose the terms it divided — a reader has to be able to recompute the
 /// value and see that the inputs are fractional. Both are `None` for a metric
 /// read directly, which is not a gap: there were no terms.
-#[derive(Debug, Clone, Copy, Default, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, Clone, Copy, Default)]
 pub struct Reading {
     pub value: Option<f64>,
     pub numerator: Option<f64>,
@@ -398,10 +398,6 @@ pub struct SeriesInput<'a> {
     /// Consulted only to distinguish "the fetch failed" from "the surface was
     /// never planned". Read the recorded reason; do not narrate a cause (I9).
     pub fetches: &'a [crate::log::FetchRecord],
-    /// What the longitudinal readers need of this snapshot, already decoded
-    /// (`HistoryFrame`). When present, readers use it instead of `responses`,
-    /// which may then be empty: that is how a long log is held in memory.
-    pub frame: Option<&'a crate::frame::HistoryFrame>,
 }
 
 impl<'a> SeriesInput<'a> {
@@ -413,67 +409,6 @@ impl<'a> SeriesInput<'a> {
             collected_at_ms: snap.collected_at_ms,
             responses: &snap.responses,
             fetches: &snap.fetches,
-            frame: None,
-        }
-    }
-
-    /// [`Self::of`] with the snapshot's pre-decoded frame.
-    pub fn of_framed(
-        r: &'a SnapshotRef,
-        snap: &'a Snapshot,
-        frame: Option<&'a crate::frame::HistoryFrame>,
-    ) -> Self {
-        SeriesInput {
-            frame,
-            ..Self::of(r, snap)
-        }
-    }
-
-    /// Decoded `stat_device`, from the frame (borrowed) or the raw responses.
-    pub fn devices(&self) -> Option<std::borrow::Cow<'a, Vec<crate::fields::DeviceHealth>>> {
-        match self.frame {
-            Some(f) => f.devices().map(std::borrow::Cow::Owned),
-            None => crate::fields::devices(self.responses).map(std::borrow::Cow::Owned),
-        }
-    }
-
-    /// Decoded VAP telemetry, from the frame or the raw responses.
-    pub fn vaps(&self) -> Option<std::borrow::Cow<'a, Vec<crate::fields::VapTelemetry>>> {
-        match self.frame {
-            Some(f) => f.vaps().map(std::borrow::Cow::Owned),
-            None => crate::fields::vaps(self.responses).map(std::borrow::Cow::Owned),
-        }
-    }
-
-    /// Decoded `stat_sta`, from the frame or the raw responses.
-    pub fn clients(&self) -> Option<std::borrow::Cow<'a, Vec<crate::fields::ClientRf>>> {
-        match self.frame {
-            Some(f) => f.clients().map(std::borrow::Cow::Owned),
-            None => crate::fields::clients(self.responses).map(std::borrow::Cow::Owned),
-        }
-    }
-
-    /// Decoded radios, from the frame or the raw responses.
-    pub fn radios(&self) -> Option<std::borrow::Cow<'a, Vec<crate::fields::Radio>>> {
-        match self.frame {
-            Some(f) => f.radios().map(std::borrow::Cow::Owned),
-            None => crate::fields::radios(self.responses).map(std::borrow::Cow::Owned),
-        }
-    }
-
-    /// Decoded `stat_health`, from the frame or the raw responses.
-    pub fn health(&self) -> Option<std::borrow::Cow<'a, crate::fields::HealthSummary>> {
-        match self.frame {
-            Some(f) => f.health().map(std::borrow::Cow::Owned),
-            None => crate::fields::health(self.responses).map(std::borrow::Cow::Owned),
-        }
-    }
-
-    /// Shape of one response body, from the frame or the raw responses.
-    pub fn surface(&self, surface: &str) -> crate::frame::SurfaceShape {
-        match self.frame {
-            Some(f) => f.shape(surface),
-            None => crate::frame::SurfaceShape::of(self.responses.get(surface)),
         }
     }
 }
@@ -996,52 +931,12 @@ fn build(refs: &[SnapshotRef], snapshots: &[Snapshot], subject: &str, spec: &Met
     build_from(&inputs, subject, spec)
 }
 
-/// One decoded surface row of one snapshot: everything [`build_from_indexed_rows`]
-/// reads from the raw row, and nothing else.
-#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
-pub struct SpecRow {
-    /// Subject id (`<mac>` or `<mac>:<radio>`).
-    pub id: String,
-    /// The row's own bucket time (`spec.time_field`), when the spec has one.
-    pub at: Option<u64>,
-    pub reading: Reading,
-    /// The observing radio or AP (`spec.observer_field`), when named.
-    pub observer: Option<String>,
-}
-
-/// A row held by an index: borrowed from the snapshot's frame, or owned when
-/// the snapshot was only available as raw responses.
-enum RowRef<'a> {
-    Frame(&'a SpecRow),
-    Owned(Box<SpecRow>),
-}
-
-impl std::ops::Deref for RowRef<'_> {
-    type Target = SpecRow;
-    fn deref(&self) -> &SpecRow {
-        match self {
-            RowRef::Frame(r) => r,
-            RowRef::Owned(r) => r,
-        }
-    }
-}
-
+#[derive(Clone, Copy)]
 struct IndexedRow<'a> {
     from: &'a str,
     from_integrity_hash: Option<&'a str>,
     collected_at_ms: Option<u64>,
-    row: RowRef<'a>,
-}
-
-/// `rows` as index entries, borrowing when they come from a frame.
-fn row_refs<'a>(rows: std::borrow::Cow<'a, [SpecRow]>) -> Vec<RowRef<'a>> {
-    match rows {
-        std::borrow::Cow::Borrowed(rows) => rows.iter().map(RowRef::Frame).collect(),
-        std::borrow::Cow::Owned(rows) => rows
-            .into_iter()
-            .map(|r| RowRef::Owned(Box::new(r)))
-            .collect(),
-    }
+    row: &'a Value,
 }
 
 #[derive(Clone, Copy, Default)]
@@ -1051,45 +946,16 @@ struct SurfaceCounts {
     fetch_failed: usize,
 }
 
-/// Decode a metric's rows out of one snapshot's raw responses. `None` when the
-/// surface carries no `data` array.
-pub fn spec_rows_of(
-    responses: &serde_json::Map<String, Value>,
-    spec: &MetricSpec,
-) -> Option<Vec<SpecRow>> {
-    let rows = responses
-        .get(spec.surface)
-        .and_then(|b| b.get("data"))
-        .and_then(Value::as_array)?;
-    let mut out = Vec::new();
-    for_each_spec_row(rows, spec, |id, row| {
-        out.push(SpecRow {
-            id,
-            at: spec
-                .time_field
-                .and_then(|f| row.get(f).and_then(Value::as_u64)),
-            reading: (spec.read)(row),
-            observer: spec.observer_field.and_then(|field| {
-                row.get(field)
-                    .and_then(Value::as_str)
-                    .filter(|value| !value.trim().is_empty())
-                    .map(str::to_string)
-            }),
-        });
-    });
-    Some(out)
-}
-
 fn surface_rows<'a>(
     input: &SeriesInput<'a>,
-    spec: &MetricSpec,
+    surface: &str,
     counts: &mut SurfaceCounts,
-) -> Option<std::borrow::Cow<'a, [SpecRow]>> {
-    let surface = spec.surface;
-    let rows: Option<std::borrow::Cow<'a, [SpecRow]>> = match input.frame {
-        Some(frame) => frame.spec_rows(spec.name).map(std::borrow::Cow::Owned),
-        None => spec_rows_of(input.responses, spec).map(std::borrow::Cow::Owned),
-    };
+) -> Option<&'a [Value]> {
+    let rows = input
+        .responses
+        .get(surface)
+        .and_then(|b| b.get("data"))
+        .and_then(Value::as_array);
     let Some(rows) = rows else {
         // WHY it is absent is recorded in the snapshot's own reachability
         // matrix; read it rather than narrating a cause.
@@ -1103,14 +969,13 @@ fn surface_rows<'a>(
         }
         return None;
     };
-    // Empty is not clean (rule 3a): `{"data":[]}` with HTTP 200 means the
-    // endpoint returned nothing, which is a different fact from the surface
-    // being absent. (A surface with rows that carry no usable subject is not
-    // empty: the frame's shape says how many raw rows there were.)
-    if input.surface(surface).data_len == Some(0) {
+    if rows.is_empty() {
+        // Empty is not clean (rule 3a): `{"data":[]}` with HTTP 200 means
+        // the endpoint returned nothing, which is a different fact from the
+        // surface being absent.
         counts.empty_surface += 1;
     }
-    Some(rows)
+    Some(rows.as_slice())
 }
 
 fn for_each_spec_row<'a>(
@@ -1166,20 +1031,17 @@ impl<'a> SeriesIndex<'a> {
         let mut surface = SurfaceCounts::default();
 
         for input in inputs {
-            let Some(rows) = surface_rows(input, spec, &mut surface) else {
+            let Some(rows) = surface_rows(input, spec.surface, &mut surface) else {
                 continue;
             };
-            for row in row_refs(rows) {
-                by_subject
-                    .entry(row.id.clone())
-                    .or_default()
-                    .push(IndexedRow {
-                        from: input.stamp,
-                        from_integrity_hash: input.integrity_hash,
-                        collected_at_ms: input.collected_at_ms,
-                        row,
-                    });
-            }
+            for_each_spec_row(rows, spec, |id, target_row| {
+                by_subject.entry(id).or_default().push(IndexedRow {
+                    from: input.stamp,
+                    from_integrity_hash: input.integrity_hash,
+                    collected_at_ms: input.collected_at_ms,
+                    row: target_row,
+                });
+            });
         }
 
         SeriesIndex {
@@ -1236,17 +1098,19 @@ fn build_from_selected(
     let mut surface = SurfaceCounts::default();
 
     for input in inputs {
-        let Some(rows) = surface_rows(input, spec, &mut surface) else {
+        let Some(rows) = surface_rows(input, spec.surface, &mut surface) else {
             continue;
         };
-        for row in row_refs(rows).into_iter().filter(|r| r.id == subject) {
-            matched.push(IndexedRow {
-                from: input.stamp,
-                from_integrity_hash: input.integrity_hash,
-                collected_at_ms: input.collected_at_ms,
-                row,
-            });
-        }
+        for_each_spec_row(rows, spec, |id, target_row| {
+            if id == subject {
+                matched.push(IndexedRow {
+                    from: input.stamp,
+                    from_integrity_hash: input.integrity_hash,
+                    collected_at_ms: input.collected_at_ms,
+                    row: target_row,
+                });
+            }
+        });
     }
 
     build_from_indexed_rows(&matched, surface, subject, spec, selection)
@@ -1291,9 +1155,9 @@ fn build_from_indexed_rows(
     let mut observer_absent = 0usize;
 
     for indexed in rows {
-        let row = &indexed.row;
+        let row = indexed.row;
         let at = match spec.time_field {
-            Some(_) => row.at,
+            Some(f) => row.get(f).and_then(Value::as_u64),
             // A sample is stamped with WHEN WE LOOKED. A snapshot with no
             // clock contributes no sampled point: there is no instant to
             // attach it to, and absence propagates rather than inventing.
@@ -1306,7 +1170,7 @@ fn build_from_indexed_rows(
             unparsable_rows += 1;
             continue;
         };
-        let reading = row.reading;
+        let reading = (spec.read)(row);
         if reading.value.is_none() {
             if reading.denominator.is_some_and(|d| d == 0.0) {
                 zero_denominator += 1;
@@ -1320,7 +1184,11 @@ fn build_from_indexed_rows(
                 both_terms_absent += 1;
             }
         }
-        let observer = row.observer.as_deref();
+        let observer = spec.observer_field.and_then(|field| {
+            row.get(field)
+                .and_then(Value::as_str)
+                .filter(|value| !value.trim().is_empty())
+        });
         if spec.observer_field.is_some() && observer.is_none() {
             observer_absent += 1;
         }
