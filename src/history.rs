@@ -647,7 +647,18 @@ pub fn build(snapshots: &[(u64, Snapshot)], ruleset: &Ruleset) -> History {
         }
     }
 
-    let mut addresses: Vec<AddressHistory> = grouped.into_values().map(address_history).collect();
+    let mut addresses = Vec::with_capacity(grouped.len());
+    for ((_, entity_key, _), transitions) in grouped {
+        if entity_key.is_some() {
+            addresses.push(address_history(transitions));
+        } else {
+            // Anonymous additions/removals have no shared identity. Combining
+            // them would label all of them with the last row's display name.
+            for transition in transitions {
+                addresses.push(address_history(vec![transition]));
+            }
+        }
+    }
     addresses.sort_by(|a, b| {
         a.transitions
             .len()

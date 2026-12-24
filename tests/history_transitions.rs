@@ -597,6 +597,59 @@ fn an_entity_gap_breaks_its_runs_while_the_surface_remains() {
     );
 }
 
+fn wlans(rows: Value, time: u64) -> (u64, Snapshot) {
+    let mut responses = Map::new();
+    responses.insert("rest_wlanconf".into(), json!({"data": rows}));
+    snapshot(responses, time)
+}
+
+#[test]
+fn anonymous_additions_remain_separately_addressable() {
+    // In these synthetic rows an ssid is a display label, not a stable key.
+    let log = [
+        wlans(json!([]), HR),
+        wlans(json!([{"ssid": "A"}, {"ssid": "B"}]), 2 * HR),
+    ];
+    let h = history::build(&log, &Ruleset::embedded().unwrap());
+    assert_eq!(h.addresses.len(), 2);
+    for (entry, ssid) in h.addresses.iter().zip(["A", "B"]) {
+        assert_eq!(
+            entry.address,
+            format!("rest_wlanconf[{ssid}].(object added)")
+        );
+        assert!(entry.entity_key.is_none());
+        assert_eq!(entry.transitions.len(), 1);
+    }
+}
+
+#[test]
+fn anonymous_fields_are_neither_stable_nor_claimable() {
+    let rs = Ruleset::embedded().unwrap();
+    let rows = |enabled: bool| {
+        json!([
+            {"ssid": "A", "enabled": enabled},
+            {"_id": "w2", "ssid": "B", "enabled": true}
+        ])
+    };
+    let log = [wlans(rows(false), HR), wlans(rows(true), 2 * HR)];
+    let h = history::build(&log, &rs);
+    let stable: Vec<_> = h
+        .stable
+        .iter()
+        .filter(|a| a.address.ends_with(".enabled"))
+        .map(|a| a.address.as_str())
+        .collect();
+    assert_eq!(stable, ["rest_wlanconf[B].enabled"]);
+
+    let claims = uniscope::diff::claimable_addresses(&log[0].1.responses, &rs);
+    let entities: Vec<_> = claims
+        .iter()
+        .filter(|(_, _, _, path)| path == "enabled")
+        .map(|(_, entity, _, _)| entity.as_deref())
+        .collect();
+    assert_eq!(entities, [Some("B")]);
+}
+
 /// A field cannot have held a value before its stable entity existed.
 ///
 /// A whole-row addition is represented by the synthetic `(object added)` path,

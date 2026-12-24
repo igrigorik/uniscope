@@ -257,16 +257,15 @@ fn diff_rows(
     ruleset: &Ruleset,
 ) {
     use std::collections::BTreeMap;
-    // Identity-keyed join; identity-less rows fall back to their canonical
-    // serialization as identity, which turns any edit into remove+add — the
-    // honest rendering when the vendor gives us nothing stable to follow.
+    // I24: match anonymous rows by the same canonical content as the drift
+    // hash. Keep that fallback separate from real IDs and out of reports.
     let declared_key = ruleset.surface(surface).map(|r| r.row_key.as_str());
-    let key_of = |row: &Value| {
-        row_identity(row, declared_key)
-            .unwrap_or_else(|| serde_json::to_string(row).unwrap_or_default())
+    let key_of = |row: &Value| match row_identity(row, declared_key) {
+        Some(id) => (Some(id), None),
+        None => (None, Some(crate::log::drift_hash(row))),
     };
-    let old_by: BTreeMap<String, &Value> = old.iter().map(|r| (key_of(r), r)).collect();
-    let new_by: BTreeMap<String, &Value> = new.iter().map(|r| (key_of(r), r)).collect();
+    let old_by: BTreeMap<_, _> = old.iter().map(|r| (key_of(r), r)).collect();
+    let new_by: BTreeMap<_, _> = new.iter().map(|r| (key_of(r), r)).collect();
     // Duplicate identities collapse last-wins in a map; the corpus never
     // exhibits duplicates, but silent row loss would be a 3a violation, so
     // the collapse is at least SAID when it happens.
@@ -281,31 +280,32 @@ fn diff_rows(
         ));
     }
 
-    for (id, old_row) in &old_by {
-        match new_by.get(id) {
-            Some(new_row) => {
+    for (key @ (id, _), old_row) in &old_by {
+        match (new_by.get(key), id) {
+            (Some(new_row), Some(id)) => {
                 let entity = display_identity(old_row);
                 diff_object(surface, &entity, id, "", old_row, new_row, changes, ruleset);
             }
-            None => changes.push(ChangeEvent {
+            (Some(_), None) => {} // identical anonymous content
+            (None, _) => changes.push(ChangeEvent {
                 surface: surface.to_string(),
                 entity: Some(display_identity(old_row)),
-                entity_key: Some((*id).clone()),
+                entity_key: id.clone(),
                 path: "(object removed)".to_string(),
                 from: Some(Value::String(display_identity(old_row))),
                 to: None,
             }),
         }
     }
-    for (id, new_row) in &new_by {
-        if !old_by.contains_key(id) {
+    for (key @ (id, _), new_row) in &new_by {
+        if !old_by.contains_key(key) {
             // Whole-row contents are deliberately NOT emitted: a new wlan row
             // carries its passphrase, and an add-event exists to say THAT it
             // appeared, not to echo it.
             changes.push(ChangeEvent {
                 surface: surface.to_string(),
                 entity: Some(display_identity(new_row)),
-                entity_key: Some(id.clone()),
+                entity_key: id.clone(),
                 path: "(object added)".to_string(),
                 from: None,
                 to: Some(Value::String(display_identity(new_row))),
@@ -335,7 +335,7 @@ pub fn claimable_paths(
         .collect()
 }
 
-/// Every leaf address the config projection carries, WITH its entity.
+/// Every claimable address on a row we can match across snapshots.
 ///
 /// `claimable_paths` derives from this rather than the reverse, so there is one
 /// leaf walker. `history` needs the entity to answer "is this address watched?":
@@ -353,8 +353,7 @@ pub fn claimable_addresses(
     claimable_addresses_from_projection(&projection, ruleset)
 }
 
-/// Every leaf address an already-computed config projection carries, WITH its
-/// entity and stable key.
+/// Claimable addresses from an already-computed config projection.
 pub fn claimable_addresses_from_projection(
     projection: &Value,
     ruleset: &Ruleset,
@@ -369,10 +368,15 @@ pub fn claimable_addresses_from_projection(
         };
         let declared = ruleset.classify.get(surface).map(|r| r.row_key.as_str());
         for row in rows {
+            // An edit to an anonymous row produces only removal and addition.
+            // No leaf can match a claim or establish stability (I28).
+            let key = row_identity(row, declared);
+            if key.is_none() {
+                continue;
+            }
             let mut leaves = std::collections::BTreeSet::new();
             walk_paths(surface, "", row, &mut leaves);
             let entity = Some(display_identity(row));
-            let key = row_identity(row, declared);
             for (_, path) in leaves {
                 out.push((surface.clone(), entity.clone(), key.clone(), path));
             }
