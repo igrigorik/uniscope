@@ -608,6 +608,46 @@ fn shape_defying_surface_is_a_note_not_silence_or_deletions() {
     );
 }
 
+#[test]
+fn identity_less_rows_compare_by_content_without_publishing_a_key() {
+    // Synthetic rows with none of the vendor's identity fields.
+    let snapshot = |row: Value, time| {
+        let mut responses = Map::new();
+        responses.insert("rest_wlanconf".into(), json!({"data": [row]}));
+        snapshot_of(responses, time)
+    };
+    let old = snapshot(
+        json!({"enabled": true, "x_passphrase": "anonymous-secret", "options": {"a": 1, "b": 2}}),
+        1000,
+    );
+    let reordered = snapshot(
+        json!({"options": {"b": 2, "a": 1}, "x_passphrase": "anonymous-secret", "enabled": true}),
+        2000,
+    );
+    assert_eq!(old.drift_hash, reordered.drift_hash);
+    let (changes, notes) = diff_snapshots(&old, &reordered, &rules());
+    assert!(changes.is_empty(), "{changes:?}");
+    assert!(notes.is_empty(), "{notes:?}");
+
+    // A real edit still yields removal plus addition. Neither row has a
+    // stable entity key, so the join must stay internal and never echo row contents.
+    let changed = snapshot(
+        json!({"enabled": false, "x_passphrase": "anonymous-secret", "options": {"a": 1, "b": 2}}),
+        3000,
+    );
+    assert_ne!(old.drift_hash, changed.drift_hash);
+    let (changes, _) = diff_snapshots(&old, &changed, &rules());
+    assert_eq!(changes.len(), 2);
+    assert_eq!(changes[0].path, "(object removed)");
+    assert_eq!(changes[1].path, "(object added)");
+    assert!(changes.iter().all(|c| c.entity_key.is_none()));
+    let serialized = serde_json::to_string(&changes).unwrap();
+    assert!(
+        !serialized.contains("anonymous-secret"),
+        "anonymous add/remove must not leak row contents through entity_key: {serialized}"
+    );
+}
+
 /// `row_key` is documented as the field that joins rows across
 /// snapshots, and the diff ignored it — joining on a hardcoded list of vendor
 /// spellings instead. A user-declared surface keyed on anything else rendered

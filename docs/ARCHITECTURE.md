@@ -156,7 +156,7 @@ Numbers are identifiers that code and tests cite. They are not a sequence, and s
 - **I23a — "We could not see it" and "it did not happen" are different findings**, and so are "our coverage is stale" and "the vendor did not log it".
 - **I24 — The drift hash and the diff never disagree.** A moved hash implies a nameable change, and a nameable change implies a moved hash.
 - **I25 — Whether an unknown field is a setting is a hypothesis.** The tool treats it as configuration and reports how many fields are unclassified.
-- **I28 — History compares consecutive comparable observations of one address.** A coverage gap widens the bracket and never becomes a value.
+- **I28 — History compares consecutive comparable observations of one address.** A coverage gap widens the bracket and never becomes a value. Without a row identity, only whole-row additions and removals are observable. Individual fields on those rows cannot be claimed or reported as stable.
 - **I29 — `diff` and `history` are different measurements.** One is the net difference between two snapshots; the other is every observed transition.
 
 ## Testing

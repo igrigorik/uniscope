@@ -227,20 +227,16 @@ fn surface_keys(projection: &Value) -> BTreeSet<String> {
 /// paths absent from that carrier. The global key set is retrospective on
 /// purpose: `None, None, value` contains two observed `None`s even though the
 /// path's spelling first appears in the last snapshot.
-fn comparable_key_ids(
-    all_keys: &[AddressKey],
-    carriers: &BTreeSet<CarrierKey>,
-    surfaces: &BTreeSet<String>,
-) -> Vec<usize> {
+fn comparable_key_ids(all_keys: &[AddressKey], carriers: &BTreeSet<CarrierKey>) -> Vec<usize> {
     all_keys
         .iter()
         .enumerate()
         .filter_map(|(id, (surface, entity_key, _))| {
-            let matches = match entity_key {
-                Some(entity_key) => carriers.contains(&(surface.clone(), entity_key.clone())),
-                None => surfaces.contains(surface),
-            };
-            matches.then_some(id)
+            // I28: watched addresses always belong to an identifiable row carrier.
+            entity_key
+                .as_ref()
+                .is_some_and(|key| carriers.contains(&(surface.clone(), key.clone())))
+                .then_some(id)
         })
         .collect()
 }
@@ -444,7 +440,7 @@ pub fn build(snapshots: &[(u64, Snapshot)], ruleset: &Ruleset) -> History {
     let num_keys = all_keys.len();
 
     for state in &mut run_states {
-        state.comparable_ids = comparable_key_ids(&all_keys, &state.carriers, &state.surfaces);
+        state.comparable_ids = comparable_key_ids(&all_keys, &state.carriers);
     }
 
     let mut coverage: Vec<(usize, u64, u64, u64)> = vec![(0, 0, 0, 0); num_keys];
@@ -647,7 +643,18 @@ pub fn build(snapshots: &[(u64, Snapshot)], ruleset: &Ruleset) -> History {
         }
     }
 
-    let mut addresses: Vec<AddressHistory> = grouped.into_values().map(address_history).collect();
+    let mut addresses = Vec::with_capacity(grouped.len());
+    for ((_, entity_key, _), transitions) in grouped {
+        if entity_key.is_some() {
+            addresses.push(address_history(transitions));
+        } else {
+            // Anonymous additions/removals have no shared identity. Combining
+            // them would label all of them with the last row's display name.
+            for transition in transitions {
+                addresses.push(address_history(vec![transition]));
+            }
+        }
+    }
     addresses.sort_by(|a, b| {
         a.transitions
             .len()
