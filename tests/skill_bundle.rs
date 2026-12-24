@@ -682,8 +682,8 @@ fn skill_version_matches_crate_and_docs_reference_only_real_subcommands() {
         .collect();
     assert_eq!(
         valid_subcommands.len(),
-        12,
-        "expected 12 top-level subcommands from --help, got: {valid_subcommands:?}"
+        13,
+        "expected 13 top-level subcommands from --help, got: {valid_subcommands:?}"
     );
 
     // Rule 2a negative control: planted fake subcommands (`uniscope log`,

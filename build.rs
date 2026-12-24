@@ -30,6 +30,61 @@ fn main() {
         rerun_if_changed(path);
     }
     println!("cargo:rustc-env=UNISCOPE_GIT_REV={}", revision());
+    write_history_keys();
+}
+
+/// Generate `history_keys.rs`: every string literal in `src/` shaped like a
+/// JSON object key. `Snapshot::load_for_history` keeps only these keys when it
+/// parses an older snapshot, so a snapshot held for longitudinal rules costs a
+/// fraction of the raw parsed response. The set over-approximates (any literal
+/// qualifies, whatever it is used for) and is regenerated on every build, so a
+/// rule that starts reading a new key keeps it without anyone editing a list.
+/// The one thing it cannot see is a key assembled at runtime (`format!`);
+/// `tests/history_slim.rs` pins that the slim and full loads agree.
+fn write_history_keys() {
+    fn walk(dir: &Path, out: &mut std::collections::BTreeSet<String>) {
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                walk(&path, out);
+            } else if path.extension().is_some_and(|e| e == "rs")
+                && let Ok(text) = std::fs::read_to_string(&path)
+            {
+                let b = text.as_bytes();
+                let key_byte = |c: u8| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'-' | b'.');
+                for i in 0..b.len() {
+                    if b[i] != b'"' {
+                        continue;
+                    }
+                    let mut j = i + 1;
+                    while j < b.len() && key_byte(b[j]) {
+                        j += 1;
+                    }
+                    if j > i + 1 && j < b.len() && b[j] == b'"' {
+                        // A dotted literal is a path (`reasons_bar_chart.phy_rate`):
+                        // each segment is a key too.
+                        for part in text[i + 1..j].split('.').filter(|p| !p.is_empty()) {
+                            out.insert(part.to_string());
+                        }
+                        out.insert(text[i + 1..j].to_string());
+                    }
+                }
+            }
+        }
+    }
+    let mut keys = std::collections::BTreeSet::new();
+    walk(Path::new("src"), &mut keys);
+    let mut code = String::from("pub static HISTORY_KEYS: &[&str] = &[\n");
+    for k in &keys {
+        code.push_str(&format!("    {k:?},\n"));
+    }
+    code.push_str("];\n");
+    if let Some(out) = std::env::var_os("OUT_DIR") {
+        let _ = std::fs::write(Path::new(&out).join("history_keys.rs"), code);
+    }
 }
 
 fn revision() -> String {

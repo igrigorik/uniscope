@@ -851,6 +851,7 @@ pub fn run_rules(
     // snapshot is a real case (fixtures, replay), and because it makes the
     // history-vs-no-history difference visible at the call site.
     let only = crate::series::SeriesInput {
+        frame: None,
         stamp: "this snapshot",
         integrity_hash: None,
         collected_at_ms,
@@ -1196,7 +1197,7 @@ fn confirmed_wired_only_clients(
         if input.collected_at_ms.is_none() {
             continue;
         }
-        let Some(rows) = crate::fields::clients(input.responses) else {
+        let Some(rows) = input.clients().map(std::borrow::Cow::into_owned) else {
             continue;
         };
         for client in rows {

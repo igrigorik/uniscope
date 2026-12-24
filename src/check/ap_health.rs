@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use serde_json::{Map, Value};
 
-use crate::fields::{PortLink, VapTelemetry, devices, vaps};
+use crate::fields::{PortLink, VapTelemetry, devices};
 
 use super::{
     CheckReport, Confidence, Evidence, Finding, Indeterminate, RULE_CPU_BASELINE,
@@ -298,7 +298,7 @@ pub(super) fn rule_port_speed_renegotiated(
     > = std::collections::BTreeMap::new();
 
     for (ts_ms, input) in clocked {
-        let Some(devs) = devices(input.responses) else {
+        let Some(devs) = input.devices().map(std::borrow::Cow::into_owned) else {
             continue;
         };
         if devs
@@ -763,7 +763,7 @@ pub(super) fn rule_device_reboot_observed(
         let Some(ts_ms) = input.collected_at_ms else {
             continue;
         };
-        if let Some(devs) = devices(input.responses) {
+        if let Some(devs) = input.devices().map(std::borrow::Cow::into_owned) {
             clocked_devs.push((ts_ms, input.stamp, devs));
         }
     }
@@ -1061,12 +1061,12 @@ pub(super) fn rule_vap_anomalies_persistent(
         anomalies_keys: std::collections::BTreeMap<String, KeyAcc>,
     }
 
-    let mut clocked_snaps: Vec<(u64, &str, Vec<VapTelemetry>)> = Vec::new();
+    let mut clocked_snaps: Vec<(u64, &str, std::borrow::Cow<'_, Vec<VapTelemetry>>)> = Vec::new();
     for input in history {
         let Some(ts_ms) = input.collected_at_ms else {
             continue;
         };
-        if let Some(snap_vaps) = vaps(input.responses)
+        if let Some(snap_vaps) = input.vaps()
             && !snap_vaps.is_empty()
         {
             clocked_snaps.push((ts_ms, input.stamp, snap_vaps));
@@ -1098,7 +1098,7 @@ pub(super) fn rule_vap_anomalies_persistent(
     // none when they do not, because nothing orders them.
     #[derive(Default)]
     struct Sightings<'a> {
-        rows: std::collections::BTreeMap<u64, Vec<VapTelemetry>>,
+        rows: std::collections::BTreeMap<u64, Vec<&'a VapTelemetry>>,
         /// The first snapshot that held this VAP at each instant, so a
         /// finding cites artifacts the VAP is actually in.
         stamps: std::collections::BTreeMap<u64, &'a str>,
@@ -1108,9 +1108,10 @@ pub(super) fn rule_vap_anomalies_persistent(
     let mut unidentified_by_device: std::collections::BTreeMap<String, (Option<String>, usize)> =
         std::collections::BTreeMap::new();
 
-    for (ts_ms, stamp, snap_vaps) in clocked_snaps {
-        for vap in snap_vaps {
-            let Some(vid) = vap_id(&vap) else {
+    for (ts_ms, stamp, snap_vaps) in &clocked_snaps {
+        let (ts_ms, stamp) = (*ts_ms, *stamp);
+        for vap in snap_vaps.iter() {
+            let Some(vid) = vap_id(vap) else {
                 let entry = unidentified_by_device
                     .entry(vap.device.mac.clone())
                     .or_insert_with(|| (vap.device.name.clone(), 0));
@@ -1127,11 +1128,11 @@ pub(super) fn rule_vap_anomalies_persistent(
     }
 
     /// One VAP row, equal to another when the fields this rule reads are.
-    struct VapReading {
-        row: VapTelemetry,
+    struct VapReading<'a> {
+        row: &'a VapTelemetry,
     }
-    impl VapReading {
-        fn of(row: VapTelemetry) -> Self {
+    impl<'a> VapReading<'a> {
+        fn of(row: &'a VapTelemetry) -> Self {
             Self { row }
         }
         fn read(&self) -> impl PartialEq + '_ {
@@ -1142,7 +1143,7 @@ pub(super) fn rule_vap_anomalies_persistent(
             )
         }
     }
-    impl PartialEq for VapReading {
+    impl PartialEq for VapReading<'_> {
         fn eq(&self, other: &Self) -> bool {
             self.read() == other.read()
         }
@@ -1155,12 +1156,12 @@ pub(super) fn rule_vap_anomalies_persistent(
         let Some(latest_vap) = sightings.rows.values().next_back().and_then(|v| v.last()) else {
             continue;
         };
-        let latest_vap = latest_vap.clone();
+        let latest_vap = (*latest_vap).clone();
         let stamp_at = sightings.stamps;
         // Rows agree when they agree on what this rule reads: the two charts
         // and the station count that marks a placeholder chart. A latency
         // reading that differs between two rows is not this rule's conflict.
-        let read_by_rule: std::collections::BTreeMap<u64, Vec<VapReading>> = sightings
+        let read_by_rule: std::collections::BTreeMap<u64, Vec<VapReading<'_>>> = sightings
             .rows
             .into_iter()
             .map(|(ts_ms, rows)| (ts_ms, rows.into_iter().map(VapReading::of).collect()))
@@ -1631,7 +1632,7 @@ pub(super) fn rule_port_errors_or_flaps_climbing(
     let mut by_port: BTreeMap<(String, u64), BTreeMap<u64, Vec<PortErrObs<'_>>>> = BTreeMap::new();
 
     for (ts_ms, input) in clocked {
-        let Some(devs) = devices(input.responses) else {
+        let Some(devs) = input.devices().map(std::borrow::Cow::into_owned) else {
             continue;
         };
         let mut saw_port = false;
@@ -2157,7 +2158,7 @@ pub(super) fn rule_mesh_backhaul_degraded(
 
     let mut by_dev_clocked: BTreeMap<String, BTreeMap<u64, Vec<MeshObs<'_>>>> = BTreeMap::new();
     for (ts_ms, input) in &clocked {
-        let Some(devs) = devices(input.responses) else {
+        let Some(devs) = input.devices().map(std::borrow::Cow::into_owned) else {
             continue;
         };
         any_stat_device = true;
@@ -2668,7 +2669,7 @@ pub(super) fn rule_device_temperature_elevated(
 
     let mut by_dev_clocked: BTreeMap<String, BTreeMap<u64, Vec<TempObs<'_>>>> = BTreeMap::new();
     for (ts_ms, input) in &clocked {
-        let Some(devs) = devices(input.responses) else {
+        let Some(devs) = input.devices().map(std::borrow::Cow::into_owned) else {
             continue;
         };
         any_stat_device = true;

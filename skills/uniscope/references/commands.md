@@ -22,6 +22,7 @@ The transcripts on this page are generated. [`tests/doc_transcripts.rs`](https:/
 | `skills` | Which skill pages ship in this binary? (`add` installs, `show` prints) | the embedded skill bundle |
 | `doctor` | Is the tool itself healthy? | the ruleset, credentials, the log, the record of runs |
 | `prune` | What local snapshots and closed event archives are past retention? (`--apply` deletes) | snapshots, monthly event archives, the ledger |
+| `otel push` | none; it sends the log's metrics and events to an OpenTelemetry collector | the newest snapshot, the findings window, the event store |
 
 `collect` and `doctor --controller` are the only commands that contact the controller. (`doctor` also does so when `UNIFI_CONTROLLER` is set in its environment.) `--data-dir` and `--site` are accepted before or after any subcommand.
 
@@ -443,6 +444,10 @@ A confirmed prediction shows that the metric did what was recorded in advance. I
 ## Machine output
 
 `collect`, `check`, `diff`, `history`, `inspect`, `series`, `predict`, `grade`, `doctor`, `prune`, `skills list` and `skills add` take `--json` (`series --json` emits the subject summary table without `--subject` or one series with it; catalog/explainer flags `--list-metrics`, `--list-rules`, and `--explain` are text-only). JSON output is not escaped for terminals and can contain hostnames, MAC addresses and free text from the controller or ledger.
+
+## `otel push`: export to an OpenTelemetry collector
+
+`uniscope otel push --endpoint http://collector:4318 --site-label home` sends OTLP/HTTP JSON: radio, port, aggregated-client, WAN and health gauges and the findings counts from the newest snapshot, and the stored events as log records. It reads the log only and never contacts the controller; run it as its own step after `collect` so a failed push cannot fail a collection. Clients are exported only as counts and averages (no MACs, hostnames or IPs), public IPv4 addresses in event text are masked, and `get_setting`, WLAN configuration and device key fields are never read. Findings come from the same evaluation as `check --since`, over `--check-window` (default `24h`). State is kept beside the log, so reruns send nothing twice; `--dry-run` sends nothing and writes no state, `--force` resends.
 
 ## `config`, `prune` and `skills`
 

@@ -873,6 +873,21 @@ impl SnapshotStore {
     /// Load one snapshot: decompress, verify the integrity hash against the
     /// exact bytes, gate on schema (I8), parse.
     pub fn load(&self, snapshot: &SnapshotRef) -> Result<Snapshot, StoreError> {
+        self.load_with(snapshot, |bytes| serde_json::from_slice::<Snapshot>(bytes))
+    }
+
+    /// Like [`Self::load`], but `responses` keeps only what longitudinal
+    /// readers consult (see [`crate::slim`]). For every snapshot except the
+    /// newest, whose predicates read the full response set.
+    pub fn load_for_history(&self, snapshot: &SnapshotRef) -> Result<Snapshot, StoreError> {
+        self.load_with(snapshot, crate::slim::parse_for_history)
+    }
+
+    fn load_with(
+        &self,
+        snapshot: &SnapshotRef,
+        parse: fn(&[u8]) -> serde_json::Result<Snapshot>,
+    ) -> Result<Snapshot, StoreError> {
         let compressed = fs::read(&snapshot.path).map_err(|e| StoreError::Io(e.to_string()))?;
         let bytes = decompress_bounded(&compressed, MAX_SNAPSHOT_DECOMPRESSED_BYTES)?;
         let actual = hex(&Sha256::digest(&bytes))[..12].to_string();
@@ -887,7 +902,7 @@ impl SnapshotStore {
         // and only run `SchemaProbe` on parse failure so a future artifact
         // whose renamed/missing fields fail to deserialize still reports
         // `SchemaFromTheFuture` instead of `Parse` (I8).
-        match serde_json::from_slice::<Snapshot>(&bytes) {
+        match parse(&bytes) {
             Ok(parsed) if parsed.schema > SCHEMA => Err(StoreError::SchemaFromTheFuture {
                 found: parsed.schema,
                 supported: SCHEMA,

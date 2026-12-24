@@ -6,7 +6,7 @@ use serde_json::{Map, Value};
 
 use crate::fields::{
     Radio, band_of_frequency_mhz, canonical_band, channel_freq_range_mhz_resolved, clients,
-    device_display_names, devices, neighbors, radios, ranges_overlap,
+    device_display_names, devices, neighbors, ranges_overlap,
 };
 
 use super::{
@@ -89,7 +89,7 @@ pub(super) fn rule_client_rate(
         if clocked_wireless_instants.contains(&ts) {
             continue;
         }
-        let Some(rows) = crate::fields::clients(input.responses) else {
+        let Some(rows) = input.clients().map(std::borrow::Cow::into_owned) else {
             continue;
         };
         if rows.iter().any(|c| {
@@ -238,12 +238,7 @@ fn recent_empty_hourly_count(
                     crate::log::FetchOutcome::Ok { rows: Some(0), .. }
                 )
         });
-        let active_non_empty = input.responses.get(active_surface).is_some_and(|v| {
-            v.get("data")
-                .and_then(Value::as_array)
-                .or_else(|| v.as_array())
-                .is_some_and(|rows| !rows.is_empty())
-        });
+        let active_non_empty = input.surface(active_surface).nonempty;
         if empty_ok && active_non_empty {
             count += 1;
         } else {
@@ -654,12 +649,12 @@ pub(super) fn rule_airtime_not_self_sustained(
     }
 
     let threshold = ruleset.thresholds.airtime_not_self_pct();
-    let mut clocked_snaps: Vec<(u64, &str, Vec<Radio>)> = Vec::new();
+    let mut clocked_snaps: Vec<(u64, &str, std::borrow::Cow<'_, Vec<Radio>>)> = Vec::new();
     for input in history {
         let Some(ts_ms) = input.collected_at_ms else {
             continue;
         };
-        if let Some(snap_radios) = radios(input.responses) {
+        if let Some(snap_radios) = input.radios() {
             clocked_snaps.push((ts_ms, input.stamp, snap_radios));
         }
     }
@@ -688,7 +683,7 @@ pub(super) fn rule_airtime_not_self_sustained(
     > = std::collections::BTreeMap::new();
 
     for (ts_ms, stamp, snap_radios) in &clocked_snaps {
-        for radio in snap_radios {
+        for radio in snap_radios.iter() {
             let radio_key = radio
                 .stats
                 .as_ref()
@@ -2038,12 +2033,12 @@ pub(super) fn rule_radio_tx_retry_sustained(
     }
 
     let threshold = ruleset.thresholds.ap_retry_pct();
-    let mut clocked_snaps: Vec<(u64, &str, Vec<Radio>)> = Vec::new();
+    let mut clocked_snaps: Vec<(u64, &str, std::borrow::Cow<'_, Vec<Radio>>)> = Vec::new();
     for input in history {
         let Some(ts_ms) = input.collected_at_ms else {
             continue;
         };
-        if let Some(snap_radios) = radios(input.responses) {
+        if let Some(snap_radios) = input.radios() {
             clocked_snaps.push((ts_ms, input.stamp, snap_radios));
         }
     }
@@ -2065,7 +2060,7 @@ pub(super) fn rule_radio_tx_retry_sustained(
 
     let mut by_radio: BTreeMap<(String, String), RadioRetryAcc<'_>> = BTreeMap::new();
     for (ts_ms, stamp, snap_radios) in &clocked_snaps {
-        for radio in snap_radios {
+        for radio in snap_radios.iter() {
             let radio_key = radio
                 .stats
                 .as_ref()
@@ -2313,7 +2308,7 @@ pub(super) fn rule_client_tx_retry_sustained(
     let mut clocked_retry_snapshots: BTreeSet<u64> = BTreeSet::new();
 
     for (ts_ms, input) in &clocked_snaps {
-        let Some(rows) = clients(input.responses) else {
+        let Some(rows) = input.clients().map(std::borrow::Cow::into_owned) else {
             continue;
         };
         let mut snap_has_retry = false;
