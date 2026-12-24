@@ -24,7 +24,7 @@ use uniscope::events::{
 use uniscope::log::{SiteLock, SnapshotMeta, SnapshotRef, SnapshotStore};
 use uniscope::quiet::{fmt_utc_ms, sanitize_terminal};
 
-use super::corpus::load_many;
+use super::corpus::verify_many;
 use super::diag;
 use super::{GlobalArgs, Progress, PruneArgs, SiteContext, parse_duration_ms};
 
@@ -446,15 +446,15 @@ pub(crate) fn run(args: PruneArgs, global: GlobalArgs) -> ExitCode {
             .collect();
         if !to_verify_refs.is_empty() {
             let progress = Progress::new("verifying snapshots", !args.json);
-            let results = load_many(&store, to_verify_refs, &progress);
+            let results = verify_many(&store, to_verify_refs, &progress);
             progress.finish();
-            for (r, res) in results {
+            for (r, ok) in results {
                 let fname = r
                     .path
                     .file_name()
                     .map(|n| n.to_string_lossy().to_string())
                     .unwrap_or_default();
-                if res.is_ok() {
+                if ok {
                     verified_filenames.insert(fname);
                 } else {
                     corrupt_filenames.insert(fname);

@@ -125,6 +125,27 @@ pub fn diff_snapshots(
     diff_snapshots_with_projections(baseline, &old, target, &new, ruleset)
 }
 
+/// Extract raw `get_setting.uniscope_projection` metadata from a snapshot's
+/// responses so streaming `history` can check I21 metadata drift without
+/// retaining raw `Snapshot` responses.
+pub(crate) fn projection_meta_of(responses: &Map<String, Value>) -> Option<Value> {
+    responses
+        .get("get_setting")
+        .and_then(|b| b.get("uniscope_projection"))
+        .cloned()
+}
+
+pub(crate) fn projection_meta_moved_note_values(
+    old_meta: Option<&Value>,
+    new_meta: Option<&Value>,
+) -> Option<String> {
+    (old_meta.is_some() && new_meta.is_some() && old_meta != new_meta).then(|| {
+        "get_setting: projection metadata moved (allowlist/dropped keys/source rows) — \
+         vendor added or removed settings objects, or the collector's allowlist changed"
+            .to_string()
+    })
+}
+
 /// I21 wrapper metadata lives on the RAW `get_setting` response (the config
 /// projection strips it); its movement is a note about the vendor's settings
 /// inventory or our allowlist, never a field change.
@@ -137,11 +158,7 @@ pub(crate) fn projection_meta_moved_note(baseline: &Snapshot, target: &Snapshot)
         .responses
         .get("get_setting")
         .and_then(|b| b.get("uniscope_projection"));
-    (old_meta.is_some() && new_meta.is_some() && old_meta != new_meta).then(|| {
-        "get_setting: projection metadata moved (allowlist/dropped keys/source rows) — \
-         vendor added or removed settings objects, or the collector's allowlist changed"
-            .to_string()
-    })
+    projection_meta_moved_note_values(old_meta, new_meta)
 }
 
 /// Diff two snapshots using pre-computed config projections, while still

@@ -17,12 +17,14 @@ mod rf;
 mod roaming;
 mod wan;
 
-use crate::fields::{Radio, optimizer, radios};
+use crate::fields::{
+    ClientRf, DeviceHealth, HealthSummary, Radio, VapTelemetry, clients, devices, health,
+    optimizer, radios, vaps,
+};
 use ap_health::{
-    RULE_DEVICE_TEMP, RULE_POE_BUDGET, RULE_PORT_ERRORS_FLAPS, rule_cpu_elevated_above_baseline,
-    rule_device_reboot_observed, rule_device_temperature_elevated, rule_mesh_backhaul_degraded,
-    rule_poe_budget_high, rule_port_errors_or_flaps_climbing, rule_port_speed_renegotiated,
-    rule_uplink_speed_below_max, rule_vap_anomalies_persistent,
+    DeviceRebootAcc, DeviceTempAcc, MeshBackhaulAcc, PortErrorsAcc, PortSpeedAcc, RULE_DEVICE_TEMP,
+    RULE_POE_BUDGET, RULE_PORT_ERRORS_FLAPS, VapAnomaliesAcc, rule_cpu_elevated_from_acc,
+    rule_poe_budget_high, rule_uplink_speed_below_max,
 };
 pub use ap_health::{RULE_MESH_BACKHAUL, mesh_flap_events};
 use governance::{
@@ -37,16 +39,16 @@ use governance::{
 };
 pub use governance::{RULE_CHANNEL_NOT_IN_EFFECT, RULE_DFS_RADAR_RECURRING, dfs_radar_recurring};
 use rf::{
-    RULE_AIRTIME_NOT_SELF, RULE_CLIENT_TX_RETRY_SUSTAINED, RULE_NEIGHBOR_CCI_STRONG,
-    RULE_OWN_SITE_CHANNEL_OVERLAP, RULE_RADIO_TX_RETRY_SUSTAINED, rule_airtime_not_self_sustained,
-    rule_ap_retry_share, rule_client_rate, rule_client_signal, rule_client_tx_retry_sustained,
-    rule_neighbor_cci_strong, rule_own_site_channel_overlap, rule_radio_tx_retry_sustained,
+    AirtimeNotSelfAcc, ClientTxRetryAcc, RULE_AIRTIME_NOT_SELF, RULE_CLIENT_TX_RETRY_SUSTAINED,
+    RULE_NEIGHBOR_CCI_STRONG, RULE_OWN_SITE_CHANNEL_OVERLAP, RULE_RADIO_TX_RETRY_SUSTAINED,
+    RadioTxRetryAcc, rule_ap_retry_share_from_acc, rule_client_rate_from_acc,
+    rule_client_signal_from_acc, rule_neighbor_cci_strong, rule_own_site_channel_overlap,
 };
-use roaming::rule_roaming_alternate_ap;
 pub use roaming::{
     RULE_ROAMING_CLIENT_PING_PONG, RULE_ROAMING_CLIENT_STICKY_OR_DEGRADED, roaming_event_rules,
 };
-use wan::rule_wan_health_degraded;
+use roaming::{RoamingStaSurfaceCounts, rule_roaming_alternate_ap_from_acc};
+use wan::WanHealthAcc;
 pub use wan::{RULE_WAN_HEALTH, wan_event_health};
 
 /// Output-contract version for the JSON rendering. Anything a script might
@@ -829,12 +831,16 @@ pub fn run_rules_over_log_selected(
         });
         return report;
     };
-    run_rules_inner(
+    let plan = CheckPlan::new(selected);
+    let mut acc = CheckAccumulator::new(plan.clone());
+    for input in history {
+        acc.push(plan.extract_snapshot(input));
+    }
+    acc.finish(
+        newest.stamp,
         newest.responses,
-        ruleset,
         newest.collected_at_ms,
-        history,
-        selected,
+        ruleset,
     )
 }
 
@@ -857,173 +863,669 @@ pub fn run_rules(
         responses,
         fetches: &[],
     };
-    run_rules_inner(responses, ruleset, collected_at_ms, &[only], None)
+    run_rules_over_log_selected(&[only], ruleset, None)
 }
 
-fn run_rules_inner(
-    responses: &Map<String, Value>,
-    ruleset: &crate::ruleset::Ruleset,
+/// Which longitudinal rules are active for a streaming `check` pass, and what
+/// response surfaces historical (non-newest) snapshots must retain when loaded
+/// through [`crate::log::SnapshotStore::load_filtered`].
+#[derive(Clone)]
+pub struct CheckPlan {
+    selected: Option<std::collections::BTreeSet<String>>,
+    ap_retry_share: bool,
+    radio_tx_retry: bool,
+    airtime_not_self: bool,
+    client_signal: bool,
+    client_rate: bool,
+    client_tx_retry: bool,
+    roaming_alt_ap: bool,
+    port_renegotiated: bool,
+    cpu_baseline: bool,
+    device_reboot: bool,
+    vap_anomalies: bool,
+    port_errors_flaps: bool,
+    mesh_backhaul: bool,
+    device_temp: bool,
+    wan_health: bool,
+}
+
+impl CheckPlan {
+    pub fn new(selected: Option<&std::collections::BTreeSet<&str>>) -> Self {
+        let want = |id: &str| selected.is_none_or(|s| s.contains(id));
+        CheckPlan {
+            selected: selected.map(|s| s.iter().map(|id| (*id).to_string()).collect()),
+            ap_retry_share: want(RULE_AP_RETRY_SHARE),
+            radio_tx_retry: want(RULE_RADIO_TX_RETRY_SUSTAINED),
+            airtime_not_self: want(RULE_AIRTIME_NOT_SELF),
+            client_signal: want(RULE_CLIENT_SIGNAL),
+            client_rate: want(RULE_CLIENT_RATE),
+            client_tx_retry: want(RULE_CLIENT_TX_RETRY_SUSTAINED),
+            roaming_alt_ap: want(RULE_ROAMING_ALTERNATE_AP),
+            port_renegotiated: want(RULE_PORT_RENEGOTIATED),
+            cpu_baseline: want(RULE_CPU_BASELINE),
+            device_reboot: want(RULE_DEVICE_REBOOT),
+            vap_anomalies: want(RULE_VAP_ANOMALIES),
+            port_errors_flaps: want(RULE_PORT_ERRORS_FLAPS),
+            mesh_backhaul: want(RULE_MESH_BACKHAUL),
+            device_temp: want(RULE_DEVICE_TEMP),
+            wan_health: want(RULE_WAN_HEALTH),
+        }
+    }
+
+    fn want(&self, id: &str) -> bool {
+        self.selected.as_ref().is_none_or(|s| s.contains(id))
+    }
+
+    fn need_radios(&self) -> bool {
+        self.airtime_not_self || self.radio_tx_retry
+    }
+
+    fn need_clients(&self) -> bool {
+        self.client_rate || self.client_tx_retry || self.roaming_alt_ap
+    }
+
+    fn need_devices(&self) -> bool {
+        self.port_renegotiated
+            || self.device_reboot
+            || self.port_errors_flaps
+            || self.mesh_backhaul
+            || self.device_temp
+    }
+
+    /// Exact set of response surface names historical snapshots need for the
+    /// selected rules, guaranteed to stay a subset of
+    /// [`crate::registry::Endpoint::in_check_history`].
+    pub fn needed_surfaces(&self) -> std::collections::BTreeSet<&'static str> {
+        let mut s = std::collections::BTreeSet::new();
+        if self.ap_retry_share {
+            s.insert("report_hourly_ap");
+            s.insert("stat_device");
+        }
+        if self.client_signal {
+            s.insert("report_hourly_user");
+            s.insert("stat_sta");
+        }
+        if self.need_radios() || self.need_devices() || self.cpu_baseline || self.vap_anomalies {
+            s.insert("stat_device");
+        }
+        if self.need_clients() {
+            s.insert("stat_sta");
+        }
+        if self.wan_health {
+            s.insert("stat_health");
+        }
+        for &name in &s {
+            debug_assert!(
+                crate::registry::Endpoint::is_check_history_surface(name),
+                "longitudinal check surface {name} missing from Endpoint::in_check_history"
+            );
+        }
+        s
+    }
+
+    /// Extract one snapshot's compact longitudinal inputs on a worker thread so
+    /// the parsed `Snapshot` JSON tree can be dropped immediately.
+    pub fn extract_snapshot(&self, input: &crate::series::SeriesInput<'_>) -> CheckSnapshotExtract {
+        let empty_ok_with_active = |endpoint: &str, active_surface: &str| -> bool {
+            let empty_ok = input.fetches.iter().any(|f| {
+                f.endpoint == endpoint
+                    && matches!(
+                        f.outcome,
+                        crate::log::FetchOutcome::Ok { rows: Some(0), .. }
+                    )
+            });
+            empty_ok
+                && input.responses.get(active_surface).is_some_and(|v| {
+                    v.get("data")
+                        .and_then(Value::as_array)
+                        .or_else(|| v.as_array())
+                        .is_some_and(|rows| !rows.is_empty())
+                })
+        };
+
+        let clocked = input.collected_at_ms.is_some();
+        let stat_sta_shape = if self.roaming_alt_ap && clocked {
+            match input.responses.get(crate::series::AP_SIGNAL_SPEC.surface) {
+                None if input.fetches.iter().any(|fetch| {
+                    fetch.endpoint == crate::series::AP_SIGNAL_SPEC.surface
+                        && matches!(fetch.outcome, crate::log::FetchOutcome::Failed { .. })
+                }) =>
+                {
+                    StatStaShape::Failed
+                }
+                None => StatStaShape::Absent,
+                Some(body) => match body.get("data").and_then(Value::as_array) {
+                    None => StatStaShape::Malformed,
+                    Some(rows) if rows.is_empty() => StatStaShape::Empty,
+                    Some(_) => StatStaShape::UnidentifiedOrRows,
+                },
+            }
+        } else {
+            StatStaShape::Absent
+        };
+
+        CheckSnapshotExtract {
+            stamp: input.stamp.to_string(),
+            collected_at_ms: input.collected_at_ms,
+            retry_rows: self
+                .ap_retry_share
+                .then(|| crate::series::extract_metric_rows(input, &crate::series::RETRY_SPEC)),
+            signal_rows: self
+                .client_signal
+                .then(|| crate::series::extract_metric_rows(input, &crate::series::SIGNAL_SPEC)),
+            rate_rows: self
+                .client_rate
+                .then(|| crate::series::extract_metric_rows(input, &crate::series::RATE_SPEC)),
+            ap_signal_rows: (self.roaming_alt_ap && clocked)
+                .then(|| crate::series::extract_metric_rows(input, &crate::series::AP_SIGNAL_SPEC)),
+            cpu_rows: (self.cpu_baseline && clocked)
+                .then(|| crate::series::extract_metric_rows(input, &crate::series::CPU_SPEC)),
+            radios: (self.need_radios() && clocked)
+                .then(|| radios(input.responses))
+                .flatten(),
+            clients: (self.need_clients() && clocked)
+                .then(|| clients(input.responses))
+                .flatten(),
+            devices: (self.need_devices() && clocked)
+                .then(|| devices(input.responses))
+                .flatten(),
+            vaps: (self.vap_anomalies && clocked)
+                .then(|| vaps(input.responses))
+                .flatten(),
+            health: (self.wan_health && clocked)
+                .then(|| health(input.responses))
+                .flatten(),
+            empty_hourly_ap_with_active_devices: self.ap_retry_share
+                && empty_ok_with_active("report_hourly_ap", "stat_device"),
+            empty_hourly_user_with_active_clients: self.client_signal
+                && empty_ok_with_active("report_hourly_user", "stat_sta"),
+            stat_sta_shape,
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+enum StatStaShape {
+    Failed,
+    Absent,
+    Malformed,
+    Empty,
+    UnidentifiedOrRows,
+}
+
+/// Compact per-snapshot longitudinal extract produced on worker threads and
+/// folded immediately by [`CheckAccumulator::push`].
+pub struct CheckSnapshotExtract {
+    stamp: String,
     collected_at_ms: Option<u64>,
-    history: &[crate::series::SeriesInput],
-    selected: Option<&std::collections::BTreeSet<&str>>,
-) -> CheckReport {
-    let mut report = CheckReport {
-        schema: CHECK_SCHEMA,
-        ..Default::default()
-    };
-    let want = |id: &str| selected.is_none_or(|s| s.contains(id));
+    retry_rows: Option<crate::series::SnapshotMetricRows>,
+    signal_rows: Option<crate::series::SnapshotMetricRows>,
+    rate_rows: Option<crate::series::SnapshotMetricRows>,
+    ap_signal_rows: Option<crate::series::SnapshotMetricRows>,
+    cpu_rows: Option<crate::series::SnapshotMetricRows>,
+    radios: Option<Vec<Radio>>,
+    clients: Option<Vec<ClientRf>>,
+    devices: Option<Vec<DeviceHealth>>,
+    vaps: Option<Vec<VapTelemetry>>,
+    health: Option<HealthSummary>,
+    empty_hourly_ap_with_active_devices: bool,
+    empty_hourly_user_with_active_clients: bool,
+    stat_sta_shape: StatStaShape,
+}
 
-    const RADIO_RULES: [&str; 8] = [
-        RULE_CHANNEL_AUTO,
-        RULE_CHANNEL_NOT_IN_EFFECT,
-        RULE_WIDTH_NOT_IN_EFFECT,
-        RULE_MIN_RSSI_ACTIVE,
-        RULE_BAND_2G_OVERLAP_RISK,
-        RULE_TX_POWER_AUTO_OR_MAX,
-        RULE_TX_POWER_BAND_IMBALANCE,
-        RULE_OWN_SITE_CHANNEL_OVERLAP,
-    ];
-    let any_radio_rule = RADIO_RULES.iter().any(|&r| want(r));
-    let want_neighbor_cci = want(RULE_NEIGHBOR_CCI_STRONG);
+#[derive(Default)]
+struct WiredTracker {
+    seen_wired: std::collections::BTreeSet<String>,
+    not_exclusively_wired: std::collections::BTreeSet<String>,
+    mac_to_id: std::collections::HashMap<String, u32>,
+    /// Clocked collection instants and the interned normalized client MACs
+    /// observed at each instant (used by `RULE_CLIENT_RATE` to count distinct
+    /// wireless instants after `wired_only` is finalized).
+    rate_instants: std::collections::BTreeMap<u64, Vec<u32>>,
+}
 
-    let decoded = if any_radio_rule || want_neighbor_cci {
-        radios(responses)
-    } else {
-        None
-    };
+impl WiredTracker {
+    fn intern(&mut self, mac: String) -> u32 {
+        if let Some(&id) = self.mac_to_id.get(&mac) {
+            return id;
+        }
+        let id = u32::try_from(self.mac_to_id.len()).expect("client count fits u32");
+        self.mac_to_id.insert(mac, id);
+        id
+    }
 
-    if any_radio_rule {
-        match &decoded {
-            Some(radios) => {
-                if want(RULE_CHANNEL_AUTO) {
-                    rule_channel_auto(radios, &mut report);
-                }
-                if want(RULE_CHANNEL_NOT_IN_EFFECT) {
-                    rule_channel_not_in_effect(radios, &mut report);
-                }
-                if want(RULE_WIDTH_NOT_IN_EFFECT) {
-                    rule_width_not_in_effect(radios, &mut report);
-                }
-                if want(RULE_MIN_RSSI_ACTIVE) {
-                    rule_min_rssi_active(radios, &mut report);
-                }
-                if want(RULE_BAND_2G_OVERLAP_RISK) {
-                    rule_band_2g_overlap_risk(radios, &mut report);
-                }
-                if want(RULE_TX_POWER_AUTO_OR_MAX) {
-                    rule_tx_power_auto_or_max(radios, &mut report);
-                }
-                if want(RULE_TX_POWER_BAND_IMBALANCE) {
-                    rule_tx_power_band_imbalance(radios, ruleset, &mut report);
-                }
-                if want(RULE_OWN_SITE_CHANNEL_OVERLAP) {
-                    rule_own_site_channel_overlap(responses, radios, ruleset, &mut report);
+    fn push(&mut self, ts_ms: u64, rows: &[ClientRf], track_rate_instants: bool) {
+        let mut ts_macs: Option<Vec<u32>> = track_rate_instants.then(Vec::new);
+        for client in rows {
+            let Some(mac) = client
+                .mac
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            else {
+                continue;
+            };
+            if client.is_wired == Some(true) {
+                self.seen_wired.insert(mac.to_string());
+            } else {
+                self.not_exclusively_wired.insert(mac.to_string());
+            }
+            if let Some(list) = ts_macs.as_mut() {
+                let id = self.intern(normalize_mac_key(mac));
+                list.push(id);
+            }
+        }
+        if let Some(mut list) = ts_macs
+            && !list.is_empty()
+        {
+            list.sort_unstable();
+            list.dedup();
+            self.rate_instants.entry(ts_ms).or_default().extend(list);
+        }
+    }
+
+    fn finish(self) -> (std::collections::BTreeSet<String>, usize) {
+        let wired_only: std::collections::BTreeSet<String> = self
+            .seen_wired
+            .difference(&self.not_exclusively_wired)
+            .cloned()
+            .collect();
+        let wired_ids: std::collections::HashSet<u32> = wired_only
+            .iter()
+            .filter_map(|mac| self.mac_to_id.get(&normalize_mac_key(mac)).copied())
+            .collect();
+        let mut wireless_instants = 0usize;
+        for macs in self.rate_instants.values() {
+            if macs.iter().any(|id| !wired_ids.contains(id)) {
+                wireless_instants += 1;
+                if wireless_instants >= 8 {
+                    break;
                 }
             }
-            None => {
-                // Couldn't check ≠ checked-and-clean: every selected radio rule
-                // declares itself indeterminate when its carrying endpoint is
-                // absent, and must NOT claim to have evaluated.
-                for rule in RADIO_RULES {
-                    if want(rule) {
-                        report.indeterminate.push(Indeterminate {
-                            rule,
-                            subject: None,
-                            reason: "stat/device absent from this snapshot — see its reachability matrix"
-                                .to_string(),
-                        });
+        }
+        (wired_only, wireless_instants)
+    }
+}
+
+/// Streaming single-pass accumulator for all 15 longitudinal snapshot `check`
+/// rules. Retains compact per-rule observations only; never holds parsed
+/// historical `Snapshot` JSON trees.
+pub struct CheckAccumulator {
+    plan: CheckPlan,
+    stamps: Vec<String>,
+    any_clocked: bool,
+    clocked_count: usize,
+    recent_empty_hourly_ap: usize,
+    recent_empty_hourly_user: usize,
+    roaming_counts: RoamingStaSurfaceCounts,
+    wired: WiredTracker,
+    ap_retry: Option<crate::series::SeriesAccumulator<'static>>,
+    client_signal: Option<crate::series::SeriesAccumulator<'static>>,
+    client_rate: Option<crate::series::SeriesAccumulator<'static>>,
+    roaming_ap_signal: Option<crate::series::SeriesAccumulator<'static>>,
+    cpu: Option<crate::series::SeriesAccumulator<'static>>,
+    airtime_not_self: AirtimeNotSelfAcc,
+    radio_tx_retry: RadioTxRetryAcc,
+    client_tx_retry: ClientTxRetryAcc,
+    port_speed: PortSpeedAcc,
+    device_reboot: DeviceRebootAcc,
+    vap_anomalies: VapAnomaliesAcc,
+    port_errors: PortErrorsAcc,
+    mesh_backhaul: MeshBackhaulAcc,
+    device_temp: DeviceTempAcc,
+    wan_health: WanHealthAcc,
+}
+
+impl CheckAccumulator {
+    pub fn new(plan: CheckPlan) -> Self {
+        let ap_retry = plan
+            .ap_retry_share
+            .then(|| crate::series::SeriesAccumulator::new(&crate::series::RETRY_SPEC));
+        let client_signal = plan
+            .client_signal
+            .then(|| crate::series::SeriesAccumulator::new(&crate::series::SIGNAL_SPEC));
+        let client_rate = plan
+            .client_rate
+            .then(|| crate::series::SeriesAccumulator::new(&crate::series::RATE_SPEC));
+        let roaming_ap_signal = plan
+            .roaming_alt_ap
+            .then(|| crate::series::SeriesAccumulator::new(&crate::series::AP_SIGNAL_SPEC));
+        let cpu = plan
+            .cpu_baseline
+            .then(|| crate::series::SeriesAccumulator::new(&crate::series::CPU_SPEC));
+        CheckAccumulator {
+            plan,
+            stamps: Vec::new(),
+            any_clocked: false,
+            clocked_count: 0,
+            recent_empty_hourly_ap: 0,
+            recent_empty_hourly_user: 0,
+            roaming_counts: RoamingStaSurfaceCounts::default(),
+            wired: WiredTracker::default(),
+            ap_retry,
+            client_signal,
+            client_rate,
+            roaming_ap_signal,
+            cpu,
+            airtime_not_self: AirtimeNotSelfAcc::default(),
+            radio_tx_retry: RadioTxRetryAcc::default(),
+            client_tx_retry: ClientTxRetryAcc::default(),
+            port_speed: PortSpeedAcc::default(),
+            device_reboot: DeviceRebootAcc::default(),
+            vap_anomalies: VapAnomaliesAcc::default(),
+            port_errors: PortErrorsAcc::default(),
+            mesh_backhaul: MeshBackhaulAcc::default(),
+            device_temp: DeviceTempAcc::default(),
+            wan_health: WanHealthAcc::default(),
+        }
+    }
+
+    pub fn push(&mut self, extract: CheckSnapshotExtract) {
+        let stamp_id = u32::try_from(self.stamps.len()).expect("snapshot count fits u32");
+        self.stamps.push(extract.stamp);
+
+        if extract.empty_hourly_ap_with_active_devices {
+            self.recent_empty_hourly_ap += 1;
+        } else {
+            self.recent_empty_hourly_ap = 0;
+        }
+        if extract.empty_hourly_user_with_active_clients {
+            self.recent_empty_hourly_user += 1;
+        } else {
+            self.recent_empty_hourly_user = 0;
+        }
+
+        if let (Some(acc), Some(rows)) = (self.ap_retry.as_mut(), extract.retry_rows) {
+            acc.push_extracted(rows);
+        }
+        if let (Some(acc), Some(rows)) = (self.client_signal.as_mut(), extract.signal_rows) {
+            acc.push_extracted(rows);
+        }
+        if let (Some(acc), Some(rows)) = (self.client_rate.as_mut(), extract.rate_rows) {
+            acc.push_extracted(rows);
+        }
+
+        let Some(ts_ms) = extract.collected_at_ms else {
+            self.roaming_counts.clockless += 1;
+            return;
+        };
+        self.any_clocked = true;
+        self.clocked_count += 1;
+        self.roaming_counts.clocked += 1;
+        if self.plan.roaming_alt_ap {
+            match extract.stat_sta_shape {
+                StatStaShape::Failed => self.roaming_counts.failed += 1,
+                StatStaShape::Absent => self.roaming_counts.absent += 1,
+                StatStaShape::Malformed => self.roaming_counts.malformed += 1,
+                StatStaShape::Empty => self.roaming_counts.empty += 1,
+                StatStaShape::UnidentifiedOrRows => self.roaming_counts.unidentified += 1,
+            }
+        }
+
+        if let (Some(acc), Some(rows)) = (self.roaming_ap_signal.as_mut(), extract.ap_signal_rows) {
+            acc.push_extracted(rows);
+        }
+        if let (Some(acc), Some(rows)) = (self.cpu.as_mut(), extract.cpu_rows) {
+            acc.push_extracted(rows);
+        }
+
+        if let Some(ref snap_radios) = extract.radios {
+            if self.plan.airtime_not_self {
+                self.airtime_not_self.push(ts_ms, stamp_id, snap_radios);
+            }
+            if self.plan.radio_tx_retry {
+                self.radio_tx_retry.push(ts_ms, stamp_id, snap_radios);
+            }
+        }
+        if let Some(ref snap_clients) = extract.clients {
+            self.wired.push(ts_ms, snap_clients, self.plan.client_rate);
+        }
+        if self.plan.client_tx_retry {
+            self.client_tx_retry.push(ts_ms, extract.clients.as_deref());
+        }
+        if let Some(ref snap_devs) = extract.devices {
+            if self.plan.port_renegotiated {
+                self.port_speed.push(ts_ms, stamp_id, snap_devs);
+            }
+            if self.plan.device_reboot {
+                self.device_reboot.push(ts_ms, stamp_id, snap_devs);
+            }
+            if self.plan.port_errors_flaps {
+                self.port_errors.push(ts_ms, stamp_id, snap_devs);
+            }
+            if self.plan.mesh_backhaul {
+                self.mesh_backhaul.push(ts_ms, stamp_id, snap_devs);
+            }
+            if self.plan.device_temp {
+                self.device_temp.push(ts_ms, stamp_id, snap_devs);
+            }
+        }
+        if self.plan.vap_anomalies
+            && let Some(snap_vaps) = extract.vaps
+        {
+            self.vap_anomalies.push(ts_ms, stamp_id, snap_vaps);
+        }
+        if self.plan.wan_health
+            && let Some(summary) = extract.health
+        {
+            self.wan_health.push(ts_ms, summary);
+        }
+    }
+
+    /// Evaluate all selected predicate rules (over the full newest snapshot)
+    /// and all selected longitudinal rules (over the streamed accumulators).
+    pub fn finish(
+        self,
+        newest_stamp: &str,
+        responses: &Map<String, Value>,
+        collected_at_ms: Option<u64>,
+        ruleset: &crate::ruleset::Ruleset,
+    ) -> CheckReport {
+        let mut report = CheckReport {
+            schema: CHECK_SCHEMA,
+            ..Default::default()
+        };
+        let plan = &self.plan;
+        let want = |id: &str| plan.want(id);
+        let newest_stamp_id = self
+            .stamps
+            .len()
+            .checked_sub(1)
+            .map(|i| u32::try_from(i).expect("stamp id fits u32"));
+        let any_clocked = collected_at_ms.is_some() || self.any_clocked;
+
+        const RADIO_RULES: [&str; 8] = [
+            RULE_CHANNEL_AUTO,
+            RULE_CHANNEL_NOT_IN_EFFECT,
+            RULE_WIDTH_NOT_IN_EFFECT,
+            RULE_MIN_RSSI_ACTIVE,
+            RULE_BAND_2G_OVERLAP_RISK,
+            RULE_TX_POWER_AUTO_OR_MAX,
+            RULE_TX_POWER_BAND_IMBALANCE,
+            RULE_OWN_SITE_CHANNEL_OVERLAP,
+        ];
+        let any_radio_rule = RADIO_RULES.iter().any(|&r| want(r));
+        let want_neighbor_cci = want(RULE_NEIGHBOR_CCI_STRONG);
+
+        let decoded = if any_radio_rule || want_neighbor_cci {
+            radios(responses)
+        } else {
+            None
+        };
+
+        if any_radio_rule {
+            match &decoded {
+                Some(radios) => {
+                    if want(RULE_CHANNEL_AUTO) {
+                        rule_channel_auto(radios, &mut report);
+                    }
+                    if want(RULE_CHANNEL_NOT_IN_EFFECT) {
+                        rule_channel_not_in_effect(radios, &mut report);
+                    }
+                    if want(RULE_WIDTH_NOT_IN_EFFECT) {
+                        rule_width_not_in_effect(radios, &mut report);
+                    }
+                    if want(RULE_MIN_RSSI_ACTIVE) {
+                        rule_min_rssi_active(radios, &mut report);
+                    }
+                    if want(RULE_BAND_2G_OVERLAP_RISK) {
+                        rule_band_2g_overlap_risk(radios, &mut report);
+                    }
+                    if want(RULE_TX_POWER_AUTO_OR_MAX) {
+                        rule_tx_power_auto_or_max(radios, &mut report);
+                    }
+                    if want(RULE_TX_POWER_BAND_IMBALANCE) {
+                        rule_tx_power_band_imbalance(radios, ruleset, &mut report);
+                    }
+                    if want(RULE_OWN_SITE_CHANNEL_OVERLAP) {
+                        rule_own_site_channel_overlap(responses, radios, ruleset, &mut report);
+                    }
+                }
+                None => {
+                    for rule in RADIO_RULES {
+                        if want(rule) {
+                            report.indeterminate.push(Indeterminate {
+                                rule,
+                                subject: None,
+                                reason: "stat/device absent from this snapshot — see its reachability matrix"
+                                    .to_string(),
+                            });
+                        }
                     }
                 }
             }
         }
-    }
-    if want_neighbor_cci {
-        rule_neighbor_cci_strong(responses, decoded.as_deref(), ruleset, &mut report);
-    }
+        if want_neighbor_cci {
+            rule_neighbor_cci_strong(responses, decoded.as_deref(), ruleset, &mut report);
+        }
 
-    if want(RULE_OPTIMIZER_STATE) {
-        match optimizer(responses) {
-            Some(policy) => {
-                rule_optimizer_state(&policy, &mut report);
-            }
-            None => {
-                report.indeterminate.push(Indeterminate {
-                    rule: RULE_OPTIMIZER_STATE,
-                    subject: None,
-                    reason: "radio_ai absent from get/setting in this snapshot (projection, fetch \
-                             failure, or this controller does not ship it) — the optimizer's state \
-                             is unknowable, which is NOT the same as off"
-                        .to_string(),
-                });
+        if want(RULE_OPTIMIZER_STATE) {
+            match optimizer(responses) {
+                Some(policy) => {
+                    rule_optimizer_state(&policy, &mut report);
+                }
+                None => {
+                    report.indeterminate.push(Indeterminate {
+                        rule: RULE_OPTIMIZER_STATE,
+                        subject: None,
+                        reason: "radio_ai absent from get/setting in this snapshot (projection, fetch \
+                                 failure, or this controller does not ship it) — the optimizer's state \
+                                 is unknowable, which is NOT the same as off"
+                            .to_string(),
+                    });
+                }
             }
         }
-    }
 
-    if want(RULE_WLAN_ROAMING_ASSISTANT) {
-        rule_wlan_roaming_assistant_active(responses, &mut report);
-    }
-    if want(RULE_WLAN_PROTOCOL_HYGIENE) {
-        rule_wlan_protocol_hygiene(responses, &mut report);
-    }
-    if want(RULE_CLASSIFICATION_COVERAGE) {
-        rule_classification_coverage(responses, ruleset, &mut report);
-    }
-    if want(RULE_AP_RETRY_SHARE) {
-        rule_ap_retry_share(responses, ruleset, collected_at_ms, history, &mut report);
-    }
-    if want(RULE_RADIO_TX_RETRY_SUSTAINED) {
-        rule_radio_tx_retry_sustained(ruleset, history, &mut report);
-    }
-    if want(RULE_AIRTIME_NOT_SELF) {
-        rule_airtime_not_self_sustained(ruleset, history, &mut report);
-    }
-    if want(RULE_CLIENT_SIGNAL) {
-        rule_client_signal(responses, ruleset, collected_at_ms, history, &mut report);
-    }
-    if want(RULE_CLIENT_RATE) {
-        rule_client_rate(responses, ruleset, history, &mut report);
-    }
-    if want(RULE_CLIENT_TX_RETRY_SUSTAINED) {
-        rule_client_tx_retry_sustained(responses, ruleset, history, &mut report);
-    }
-    if want(RULE_ROAMING_ALTERNATE_AP) {
-        rule_roaming_alternate_ap(responses, ruleset, history, &mut report);
-    }
-    if want(RULE_UPLINK_SPEED) {
-        rule_uplink_speed_below_max(responses, &mut report);
-    }
-    if want(RULE_PORT_RENEGOTIATED) {
-        rule_port_speed_renegotiated(responses, history, &mut report);
-    }
-    if want(RULE_CPU_BASELINE) {
-        rule_cpu_elevated_above_baseline(responses, ruleset, history, &mut report);
-    }
-    if want(RULE_DEVICE_REBOOT) {
-        rule_device_reboot_observed(responses, history, &mut report);
-    }
-    if want(RULE_VAP_ANOMALIES) {
-        rule_vap_anomalies_persistent(history, &mut report);
-    }
-    if want(RULE_FIRMWARE_SKEW) {
-        rule_firmware_skew(responses, &mut report);
-    }
-    if want(RULE_PORT_ERRORS_FLAPS) {
-        rule_port_errors_or_flaps_climbing(history, &mut report);
-    }
-    if want(RULE_POE_BUDGET) {
-        rule_poe_budget_high(responses, &mut report);
-    }
-    if want(RULE_MESH_BACKHAUL) {
-        rule_mesh_backhaul_degraded(history, ruleset, &mut report);
-    }
-    if want(RULE_DEVICE_TEMP) {
-        rule_device_temperature_elevated(history, ruleset, &mut report);
-    }
-    if want(RULE_WAN_HEALTH) {
-        rule_wan_health_degraded(history, ruleset, &mut report);
-    }
+        if want(RULE_WLAN_ROAMING_ASSISTANT) {
+            rule_wlan_roaming_assistant_active(responses, &mut report);
+        }
+        if want(RULE_WLAN_PROTOCOL_HYGIENE) {
+            rule_wlan_protocol_hygiene(responses, &mut report);
+        }
+        if want(RULE_CLASSIFICATION_COVERAGE) {
+            rule_classification_coverage(responses, ruleset, &mut report);
+        }
 
-    report
+        let (wired_only, clocked_wireless_instants) = self.wired.finish();
+
+        if let Some(ref acc) = self.ap_retry {
+            rule_ap_retry_share_from_acc(
+                responses,
+                ruleset,
+                any_clocked,
+                self.recent_empty_hourly_ap,
+                acc,
+                &mut report,
+            );
+        }
+        if plan.radio_tx_retry {
+            self.radio_tx_retry
+                .finish(&self.stamps, ruleset, &mut report);
+        }
+        if plan.airtime_not_self {
+            self.airtime_not_self
+                .finish(&self.stamps, ruleset, &mut report);
+        }
+        if let Some(ref acc) = self.client_signal {
+            rule_client_signal_from_acc(
+                responses,
+                ruleset,
+                any_clocked,
+                self.recent_empty_hourly_user,
+                acc,
+                &mut report,
+            );
+        }
+        if let Some(ref acc) = self.client_rate {
+            rule_client_rate_from_acc(
+                responses,
+                ruleset,
+                acc,
+                &wired_only,
+                self.any_clocked,
+                clocked_wireless_instants,
+                &mut report,
+            );
+        }
+        if plan.client_tx_retry {
+            self.client_tx_retry
+                .finish(responses, ruleset, &wired_only, &mut report);
+        }
+        if let Some(ref acc) = self.roaming_ap_signal {
+            rule_roaming_alternate_ap_from_acc(
+                responses,
+                ruleset,
+                acc,
+                &wired_only,
+                self.roaming_counts,
+                &mut report,
+            );
+        }
+        if want(RULE_UPLINK_SPEED) {
+            rule_uplink_speed_below_max(responses, &mut report);
+        }
+        if plan.port_renegotiated {
+            self.port_speed.finish(&self.stamps, responses, &mut report);
+        }
+        if let Some(ref acc) = self.cpu {
+            rule_cpu_elevated_from_acc(responses, ruleset, self.clocked_count, acc, &mut report);
+        }
+        if plan.device_reboot {
+            self.device_reboot
+                .finish(&self.stamps, responses, &mut report);
+        }
+        if plan.vap_anomalies {
+            self.vap_anomalies.finish(&self.stamps, &mut report);
+        }
+        if want(RULE_FIRMWARE_SKEW) {
+            rule_firmware_skew(responses, &mut report);
+        }
+        if plan.port_errors_flaps {
+            let newest_resp = newest_stamp_id.map(|_| responses);
+            self.port_errors
+                .finish(&self.stamps, newest_resp, &mut report);
+        }
+        if want(RULE_POE_BUDGET) {
+            rule_poe_budget_high(responses, &mut report);
+        }
+        if plan.mesh_backhaul {
+            let newest = newest_stamp_id.map(|id| (id, responses));
+            self.mesh_backhaul
+                .finish(&self.stamps, newest, ruleset, &mut report);
+        }
+        if plan.device_temp {
+            let newest = newest_stamp_id.map(|id| (id, responses));
+            self.device_temp
+                .finish(&self.stamps, newest, ruleset, &mut report);
+        }
+        if plan.wan_health {
+            let newest = newest_stamp_id.map(|_| (newest_stamp, responses));
+            self.wan_health.finish(newest, ruleset, &mut report);
+        }
+
+        report
+    }
 }
 
 fn radio_subject(radio: &Radio) -> Subject {
@@ -1179,43 +1681,6 @@ fn normalize_mac_key(mac: &str) -> String {
         .unwrap_or_else(|_| mac.trim().to_string())
 }
 
-/// Client MACs observed exclusively with `is_wired == Some(true)` across
-/// clocked `stat_sta` snapshots (never `Some(false)` or `None`).
-///
-/// Structured absence (I2): wired clients legitimately lack wireless RF
-/// fields (`rx_rate`, `signal`, `ap_mac`), so confirmed wired-only clients are
-/// excluded from wireless `stat_sta` rules. A client that switched between
-/// wired and wireless, or whose `is_wired` flag was absent (`None`), stays in
-/// the wireless evaluation set.
-fn confirmed_wired_only_clients(
-    history: &[crate::series::SeriesInput],
-) -> std::collections::BTreeSet<String> {
-    let mut seen_wired = std::collections::BTreeSet::new();
-    let mut not_exclusively_wired = std::collections::BTreeSet::new();
-    for input in history {
-        if input.collected_at_ms.is_none() {
-            continue;
-        }
-        let Some(rows) = crate::fields::clients(input.responses) else {
-            continue;
-        };
-        for client in rows {
-            let Some(mac) = client.mac else {
-                continue;
-            };
-            if client.is_wired == Some(true) {
-                seen_wired.insert(mac);
-            } else {
-                not_exclusively_wired.insert(mac);
-            }
-        }
-    }
-    seen_wired
-        .difference(&not_exclusively_wired)
-        .cloned()
-        .collect()
-}
-
 /// A client's subject, named from `stat_sta` when the snapshot carries it. A
 /// client that has left since the buckets were recorded has no name here, which
 /// is a different fact from being unnamed — 24 of 29 unnamed subjects on this
@@ -1317,20 +1782,45 @@ impl TimestampTies {
 ///   cannot inflate sample counts.
 /// - When observations at timestamp `t` disagree, drop timestamp `t` entirely
 ///   and increment `unorderable_conflicts`.
-fn resolve_cotemporal<T: PartialEq>(
-    map: std::collections::BTreeMap<u64, Vec<T>>,
+///
+/// Inline co-temporal fold for one timestamp: avoids allocating a `Vec<T>` per
+/// `(subject, ts_ms)` while preserving exact `resolve_cotemporal` semantics
+/// (keep `first` iff every observation at `ts_ms` equals `first`; else drop).
+pub(super) enum Cotemporal<T> {
+    One(T),
+    Conflict,
+}
+
+impl<T: PartialEq> Cotemporal<T> {
+    pub(super) fn push(map: &mut std::collections::BTreeMap<u64, Self>, ts_ms: u64, value: T) {
+        match map.entry(ts_ms) {
+            std::collections::btree_map::Entry::Vacant(v) => {
+                v.insert(Cotemporal::One(value));
+            }
+            std::collections::btree_map::Entry::Occupied(mut o) => {
+                o.get_mut().merge(value);
+            }
+        }
+    }
+
+    pub(super) fn merge(&mut self, value: T) {
+        if let Cotemporal::One(first) = self
+            && *first != value
+        {
+            *self = Cotemporal::Conflict;
+        }
+    }
+}
+
+fn resolve_cotemporal<T>(
+    map: std::collections::BTreeMap<u64, Cotemporal<T>>,
 ) -> (Vec<(u64, T)>, usize) {
     let mut resolved = Vec::with_capacity(map.len());
     let mut unorderable_conflicts = 0usize;
-    for (ts, values) in map {
-        let mut iter = values.into_iter();
-        let Some(first) = iter.next() else {
-            continue;
-        };
-        if iter.all(|v| v == first) {
-            resolved.push((ts, first));
-        } else {
-            unorderable_conflicts += 1;
+    for (ts, slot) in map {
+        match slot {
+            Cotemporal::One(first) => resolved.push((ts, first)),
+            Cotemporal::Conflict => unorderable_conflicts += 1,
         }
     }
     (resolved, unorderable_conflicts)

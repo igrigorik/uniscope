@@ -485,36 +485,50 @@ pub(crate) fn run(args: DiffArgs, global: GlobalArgs) -> ExitCode {
     };
 
     let correlations = if args.with_metrics {
-        let corpus = match super::corpus::SnapshotCorpus::load(&data_dir, &site, !args.json) {
-            Ok(c) => c,
+        let plan = uniscope::attribute::CorrelationPlan::new(&report.changes, window);
+        let mut acc = uniscope::attribute::CorrelationAccumulator::new(&plan);
+        let progress = super::Progress::new("loading snapshots", !args.json);
+        let summary = match super::corpus::SnapshotCorpus::stream_mapped_since_with_progress(
+            &data_dir,
+            &site,
+            None,
+            false,
+            &uniscope::attribute::CorrelationPlan::needed_surface,
+            &progress,
+            &|reference, snapshot, _is_newest| {
+                let input = uniscope::series::SeriesInput::of(&reference, &snapshot);
+                plan.extract_snapshot(&input)
+            },
+            |batch| {
+                for extract in batch {
+                    acc.push(extract);
+                }
+            },
+        ) {
+            Ok(s) => {
+                progress.finish();
+                s
+            }
             Err(e) => {
+                progress.finish();
                 diag!("uniscope: {e}");
                 return ExitCode::from(2);
             }
         };
-        for anomaly in &corpus.anomalies {
+        for anomaly in &summary.anomalies {
             diag!(
                 "note: {} — {}",
                 uniscope::quiet::sanitize_terminal(&anomaly.path.display().to_string()),
                 anomaly.reason
             );
         }
-        for (r, e) in &corpus.unreadable {
+        for (r, e) in &summary.unreadable {
             diag!(
                 "note: unreadable snapshot {} excluded from --with-metrics: {e}",
                 r.stamp
             );
         }
-        let series_inputs: Vec<uniscope::series::SeriesInput> = corpus
-            .loaded
-            .iter()
-            .map(|(r, s)| uniscope::series::SeriesInput::of(r, s))
-            .collect();
-        Some(uniscope::attribute::correlate_changes_with_series(
-            &report.changes,
-            &series_inputs,
-            window,
-        ))
+        Some(acc.finish())
     } else {
         None
     };

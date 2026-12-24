@@ -931,19 +931,368 @@ fn build(refs: &[SnapshotRef], snapshots: &[Snapshot], subject: &str, spec: &Met
     build_from(&inputs, subject, spec)
 }
 
-#[derive(Clone, Copy)]
-struct IndexedRow<'a> {
-    from: &'a str,
-    from_integrity_hash: Option<&'a str>,
-    collected_at_ms: Option<u64>,
-    row: &'a Value,
-}
-
 #[derive(Clone, Copy, Default)]
 struct SurfaceCounts {
     no_surface: usize,
     empty_surface: usize,
     fetch_failed: usize,
+}
+
+impl SurfaceCounts {
+    fn add(&mut self, other: SurfaceCounts) {
+        self.no_surface += other.no_surface;
+        self.empty_surface += other.empty_surface;
+        self.fetch_failed += other.fetch_failed;
+    }
+}
+
+fn reading_differs(
+    a_reading: &Reading,
+    a_observer: Option<u32>,
+    b_reading: &Reading,
+    b_observer: Option<u32>,
+) -> bool {
+    (
+        a_reading.value.map(f64::to_bits),
+        a_reading.numerator.map(f64::to_bits),
+        a_reading.denominator.map(f64::to_bits),
+    ) != (
+        b_reading.value.map(f64::to_bits),
+        b_reading.numerator.map(f64::to_bits),
+        b_reading.denominator.map(f64::to_bits),
+    ) || a_observer != b_observer
+}
+
+struct SnapProvenance {
+    stamp: String,
+    integrity_hash: Option<String>,
+    collected_at_ms: Option<u64>,
+}
+
+/// Compact owned extraction of one snapshot's contribution to one
+/// [`MetricSpec`]. Produced on parallel streaming worker threads so the full
+/// `Snapshot` can be dropped before returning to [`SeriesAccumulator`].
+pub struct SnapshotMetricRows {
+    stamp: String,
+    integrity_hash: Option<String>,
+    collected_at_ms: Option<u64>,
+    surface: SurfaceCounts,
+    rows: Vec<ExtractedMetricRow>,
+    other_subjects: Vec<String>,
+}
+
+struct ExtractedMetricRow {
+    subject: String,
+    at_ms: Option<u64>,
+    reading: Reading,
+    observer: Option<String>,
+}
+
+/// Extract one snapshot's rows for `spec` into a compact owned batch, storing
+/// readings only for subjects accepted by `keep_subject` while still recording
+/// every observed subject ID for discovery and refusal diagnostics.
+pub fn extract_metric_rows_filtered(
+    input: &SeriesInput<'_>,
+    spec: &MetricSpec,
+    keep_subject: impl Fn(&str) -> bool,
+) -> SnapshotMetricRows {
+    let mut surface = SurfaceCounts::default();
+    let mut rows = Vec::new();
+    let mut other_subjects = Vec::new();
+    if let Some(raw_rows) = surface_rows(input, spec.surface, &mut surface) {
+        for_each_spec_row(raw_rows, spec, |subject, row| {
+            if !keep_subject(&subject) {
+                other_subjects.push(subject);
+                return;
+            }
+            let at_ms = match spec.time_field {
+                Some(f) => row.get(f).and_then(Value::as_u64),
+                None => input.collected_at_ms,
+            };
+            let reading = if at_ms.is_some() {
+                (spec.read)(row)
+            } else {
+                Reading::default()
+            };
+            let observer = if at_ms.is_some() {
+                spec.observer_field.and_then(|field| {
+                    row.get(field)
+                        .and_then(Value::as_str)
+                        .filter(|v| !v.trim().is_empty())
+                        .map(str::to_string)
+                })
+            } else {
+                None
+            };
+            rows.push(ExtractedMetricRow {
+                subject,
+                at_ms,
+                reading,
+                observer,
+            });
+        });
+    }
+    SnapshotMetricRows {
+        stamp: input.stamp.to_string(),
+        integrity_hash: input.integrity_hash.map(str::to_string),
+        collected_at_ms: input.collected_at_ms,
+        surface,
+        rows,
+        other_subjects,
+    }
+}
+
+/// Extract every subject's rows for `spec` from one snapshot.
+pub fn extract_metric_rows(input: &SeriesInput<'_>, spec: &MetricSpec) -> SnapshotMetricRows {
+    extract_metric_rows_filtered(input, spec, |_| true)
+}
+
+/// O(1) incremental fold of all sightings sharing one `(subject, at_ms)` label.
+///
+/// Replaces retaining `Vec<Sighting>` across 24+ vendor re-sightings while
+/// preserving exact order-independent revision detection, clockless ambiguity,
+/// co-temporal conflict rejection, and deterministic provenance tie-breaking.
+struct SightingFold {
+    count: usize,
+    any_clockless: bool,
+    revised: bool,
+    first_reading: Reading,
+    first_observer: Option<u32>,
+    best_clock: Option<u64>,
+    best_conflict: bool,
+    best_snap_id: u32,
+    best_reading: Reading,
+    best_observer: Option<u32>,
+}
+
+impl SightingFold {
+    fn first(
+        snap_id: u32,
+        collected_at_ms: Option<u64>,
+        reading: Reading,
+        observer: Option<u32>,
+    ) -> Self {
+        SightingFold {
+            count: 1,
+            any_clockless: collected_at_ms.is_none(),
+            revised: false,
+            first_reading: reading,
+            first_observer: observer,
+            best_clock: collected_at_ms,
+            best_conflict: false,
+            best_snap_id: snap_id,
+            best_reading: reading,
+            best_observer: observer,
+        }
+    }
+
+    fn push(
+        &mut self,
+        snap_id: u32,
+        collected_at_ms: Option<u64>,
+        reading: Reading,
+        observer: Option<u32>,
+        snaps: &[SnapProvenance],
+    ) {
+        self.count += 1;
+        if collected_at_ms.is_none() {
+            self.any_clockless = true;
+        }
+        if reading_differs(&reading, observer, &self.first_reading, self.first_observer) {
+            self.revised = true;
+        }
+        if self.any_clockless {
+            return;
+        }
+        let (Some(clk), Some(best_clk)) = (collected_at_ms, self.best_clock) else {
+            return;
+        };
+        match clk.cmp(&best_clk) {
+            std::cmp::Ordering::Greater => {
+                self.best_clock = Some(clk);
+                self.best_conflict = false;
+                self.best_snap_id = snap_id;
+                self.best_reading = reading;
+                self.best_observer = observer;
+            }
+            std::cmp::Ordering::Equal => {
+                if reading_differs(&reading, observer, &self.best_reading, self.best_observer) {
+                    self.best_conflict = true;
+                } else if !self.best_conflict {
+                    let cur = &snaps[snap_id as usize];
+                    let best = &snaps[self.best_snap_id as usize];
+                    if (&cur.stamp, &cur.integrity_hash) > (&best.stamp, &best.integrity_hash) {
+                        self.best_snap_id = snap_id;
+                        self.best_reading = reading;
+                        self.best_observer = observer;
+                    }
+                }
+            }
+            std::cmp::Ordering::Less => {}
+        }
+    }
+
+    fn resolve_latest(&self) -> Option<(u32, Reading, Option<u32>)> {
+        if self.count == 1 {
+            Some((self.best_snap_id, self.best_reading, self.best_observer))
+        } else if self.any_clockless || self.best_conflict {
+            None
+        } else {
+            Some((self.best_snap_id, self.best_reading, self.best_observer))
+        }
+    }
+}
+
+#[derive(Default)]
+struct SubjectAccum {
+    sightings: BTreeMap<u64, SightingFold>,
+    has_clocked_row: bool,
+    unparsable_rows: usize,
+    term_absent: usize,
+    numerator_absent: usize,
+    both_terms_absent: usize,
+    zero_denominator: usize,
+    negative_denominator: usize,
+    observer_absent: usize,
+}
+
+/// Streaming owned accumulator for one [`MetricSpec`] across an arbitrarily
+/// long snapshot log without retaining parsed `Snapshot` JSON trees.
+pub struct SeriesAccumulator<'s> {
+    spec: &'s MetricSpec,
+    snaps: Vec<SnapProvenance>,
+    observer_to_id: std::collections::HashMap<String, u32>,
+    observers: Vec<String>,
+    by_subject: BTreeMap<String, SubjectAccum>,
+    known_subjects: std::collections::BTreeSet<String>,
+    surface: SurfaceCounts,
+}
+
+impl<'s> SeriesAccumulator<'s> {
+    pub fn new(spec: &'s MetricSpec) -> Self {
+        SeriesAccumulator {
+            spec,
+            snaps: Vec::new(),
+            observer_to_id: std::collections::HashMap::new(),
+            observers: Vec::new(),
+            by_subject: BTreeMap::new(),
+            known_subjects: std::collections::BTreeSet::new(),
+            surface: SurfaceCounts::default(),
+        }
+    }
+
+    fn intern_observer(&mut self, obs: Option<String>) -> Option<u32> {
+        let obs = obs?;
+        if let Some(&id) = self.observer_to_id.get(&obs) {
+            return Some(id);
+        }
+        let id = u32::try_from(self.observers.len()).expect("observer count fits u32");
+        self.observers.push(obs.clone());
+        self.observer_to_id.insert(obs, id);
+        Some(id)
+    }
+
+    /// Absorb one snapshot's pre-extracted rows (typically produced on a
+    /// parallel worker thread via [`extract_metric_rows`]).
+    pub fn push_extracted(&mut self, batch: SnapshotMetricRows) {
+        self.surface.add(batch.surface);
+        for subject in batch.other_subjects {
+            self.known_subjects.insert(subject);
+        }
+        if batch.rows.is_empty() {
+            return;
+        }
+        let snap_id = u32::try_from(self.snaps.len()).expect("snapshot count fits u32");
+        let collected_at_ms = batch.collected_at_ms;
+        self.snaps.push(SnapProvenance {
+            stamp: batch.stamp,
+            integrity_hash: batch.integrity_hash,
+            collected_at_ms,
+        });
+        for row in batch.rows {
+            let observer_id = self.intern_observer(row.observer);
+            self.known_subjects.insert(row.subject.clone());
+            let entry = self.by_subject.entry(row.subject).or_default();
+            if collected_at_ms.is_some() {
+                entry.has_clocked_row = true;
+            }
+            let Some(at_ms) = row.at_ms else {
+                entry.unparsable_rows += 1;
+                continue;
+            };
+            let reading = row.reading;
+            if reading.value.is_none() {
+                if reading.denominator.is_some_and(|d| d == 0.0) {
+                    entry.zero_denominator += 1;
+                } else if reading.denominator.is_some_and(|d| d < 0.0) {
+                    entry.negative_denominator += 1;
+                } else if reading.numerator.is_none() && reading.denominator.is_some() {
+                    entry.numerator_absent += 1;
+                } else if reading.missing_term {
+                    entry.term_absent += 1;
+                } else if reading.numerator.is_none() && reading.denominator.is_none() {
+                    entry.both_terms_absent += 1;
+                }
+            }
+            if self.spec.observer_field.is_some() && observer_id.is_none() {
+                entry.observer_absent += 1;
+            }
+            match entry.sightings.entry(at_ms) {
+                std::collections::btree_map::Entry::Vacant(v) => {
+                    v.insert(SightingFold::first(
+                        snap_id,
+                        collected_at_ms,
+                        reading,
+                        observer_id,
+                    ));
+                }
+                std::collections::btree_map::Entry::Occupied(mut o) => {
+                    o.get_mut()
+                        .push(snap_id, collected_at_ms, reading, observer_id, &self.snaps);
+                }
+            }
+        }
+    }
+
+    /// Convenience helper for in-memory callers holding a [`SeriesInput`].
+    pub fn push_input(&mut self, input: &SeriesInput<'_>) {
+        self.push_extracted(extract_metric_rows(input, self.spec));
+    }
+
+    /// Distinct subjects observed on this metric's surface, in sorted order.
+    pub fn subjects(&self) -> Vec<&str> {
+        self.known_subjects.iter().map(String::as_str).collect()
+    }
+
+    /// Subjects with at least one accumulated row from a clocked snapshot.
+    pub(crate) fn clocked_subjects(&self) -> Vec<&str> {
+        self.by_subject
+            .iter()
+            .filter(|(_, acc)| acc.has_clocked_row)
+            .map(|(subject, _)| subject.as_str())
+            .collect()
+    }
+
+    /// Build the full [`Series`] for one subject.
+    pub fn build(&self, subject: &str) -> Series {
+        self.build_selected(subject, None)
+    }
+
+    /// Build the [`Series`] for one subject, scoped to an optional
+    /// [`SeriesSelection`] window while preserving full-corpus metrology.
+    pub fn build_selected(&self, subject: &str, selection: Option<SeriesSelection>) -> Series {
+        let empty = SubjectAccum::default();
+        let acc = self.by_subject.get(subject).unwrap_or(&empty);
+        build_from_subject_accum(
+            acc,
+            &self.snaps,
+            &self.observers,
+            self.surface,
+            subject,
+            self.spec,
+            selection,
+        )
+    }
 }
 
 fn surface_rows<'a>(
@@ -1016,70 +1365,36 @@ fn for_each_spec_row<'a>(
 }
 
 /// Single-pass index of one metric's surface rows across a snapshot slice,
-/// grouped by subject. Avoids rescanning every snapshot for every subject when
-/// evaluating all subjects (O(S * R) total instead of O(S * C * R)), while
-/// producing the exact same [`Series`] as [`build_from`].
+/// grouped by subject. Thin wrapper over [`SeriesAccumulator`] so slice-based
+/// and streaming callers execute the exact same metrology (I27).
 pub struct SeriesIndex<'a> {
-    spec: &'a MetricSpec,
-    by_subject: BTreeMap<String, Vec<IndexedRow<'a>>>,
-    surface: SurfaceCounts,
+    acc: SeriesAccumulator<'a>,
 }
 
 impl<'a> SeriesIndex<'a> {
     pub fn new(inputs: &[SeriesInput<'a>], spec: &'a MetricSpec) -> Self {
-        let mut by_subject: BTreeMap<String, Vec<IndexedRow<'a>>> = BTreeMap::new();
-        let mut surface = SurfaceCounts::default();
-
+        let mut acc = SeriesAccumulator::new(spec);
         for input in inputs {
-            let Some(rows) = surface_rows(input, spec.surface, &mut surface) else {
-                continue;
-            };
-            for_each_spec_row(rows, spec, |id, target_row| {
-                by_subject.entry(id).or_default().push(IndexedRow {
-                    from: input.stamp,
-                    from_integrity_hash: input.integrity_hash,
-                    collected_at_ms: input.collected_at_ms,
-                    row: target_row,
-                });
-            });
+            acc.push_input(input);
         }
-
-        SeriesIndex {
-            spec,
-            by_subject,
-            surface,
-        }
+        SeriesIndex { acc }
     }
 
     /// Distinct subjects observed on this metric's surface, in sorted order.
     pub fn subjects(&self) -> Vec<&str> {
-        self.by_subject.keys().map(String::as_str).collect()
-    }
-
-    /// Subjects with at least one row from a clocked snapshot, in sorted order.
-    pub(crate) fn clocked_subjects(&self) -> Vec<&str> {
-        self.by_subject
-            .iter()
-            .filter(|(_, rows)| rows.iter().any(|r| r.collected_at_ms.is_some()))
-            .map(|(subject, _)| subject.as_str())
-            .collect()
+        self.acc.subjects()
     }
 
     /// Build the [`Series`] for one subject from the pre-indexed rows.
     pub fn build(&self, subject: &str) -> Series {
-        self.build_selected(subject, None)
+        self.acc.build(subject)
     }
 
     /// Build the [`Series`] for one subject from the pre-indexed rows, scoped
     /// to an optional [`SeriesSelection`] window while preserving full-corpus
     /// settledness and bucket-width metrology.
     pub fn build_selected(&self, subject: &str, selection: Option<SeriesSelection>) -> Series {
-        let rows = self
-            .by_subject
-            .get(subject)
-            .map(Vec::as_slice)
-            .unwrap_or(&[]);
-        build_from_indexed_rows(rows, self.surface, subject, self.spec, selection)
+        self.acc.build_selected(subject, selection)
     }
 }
 
@@ -1094,50 +1409,24 @@ fn build_from_selected(
     spec: &MetricSpec,
     selection: Option<SeriesSelection>,
 ) -> Series {
-    let mut matched = Vec::new();
-    let mut surface = SurfaceCounts::default();
-
+    let mut acc = SeriesAccumulator::new(spec);
     for input in inputs {
-        let Some(rows) = surface_rows(input, spec.surface, &mut surface) else {
-            continue;
-        };
-        for_each_spec_row(rows, spec, |id, target_row| {
-            if id == subject {
-                matched.push(IndexedRow {
-                    from: input.stamp,
-                    from_integrity_hash: input.integrity_hash,
-                    collected_at_ms: input.collected_at_ms,
-                    row: target_row,
-                });
-            }
-        });
+        acc.push_extracted(extract_metric_rows_filtered(input, spec, |id| {
+            id == subject
+        }));
     }
-
-    build_from_indexed_rows(&matched, surface, subject, spec, selection)
+    acc.build_selected(subject, selection)
 }
 
-fn build_from_indexed_rows(
-    rows: &[IndexedRow<'_>],
+fn build_from_subject_accum(
+    acc: &SubjectAccum,
+    snaps: &[SnapProvenance],
+    observers: &[String],
     surface: SurfaceCounts,
     subject: &str,
     spec: &MetricSpec,
     selection: Option<SeriesSelection>,
 ) -> Series {
-    // Point label -> sightings. A vendor hour accumulates, so the unique
-    // greatest body-clock sighting wins; missing/tied chronology never does.
-    /// One sighting of a bucket: which snapshot, when it was collected, and the
-    /// two terms as read. Named because the tuple was unreadable.
-    struct Sighting<'a> {
-        from: &'a str,
-        from_integrity_hash: Option<&'a str>,
-        collected_at_ms: Option<u64>,
-        observer: Option<&'a str>,
-        reading: Reading,
-    }
-    // Keep all sightings together. Two parallel maps — one for "latest" and
-    // one for revision terms — let insertion order masquerade as chronology
-    // whenever a body clock was absent or tied.
-    let mut sightings: BTreeMap<u64, Vec<Sighting>> = BTreeMap::new();
     // Distinguish the reasons a snapshot contributed nothing, because they have
     // different remedies and the reachability matrix already knows which is
     // which (I9). One collapsed note would assert a cause that was never read.
@@ -1146,60 +1435,34 @@ fn build_from_indexed_rows(
         empty_surface,
         fetch_failed,
     } = surface;
-    let mut unparsable_rows = 0usize;
-    let mut term_absent = 0usize;
-    let mut numerator_absent = 0usize;
-    let mut both_terms_absent = 0usize;
-    let mut zero_denominator = 0usize;
-    let mut negative_denominator = 0usize;
-    let mut observer_absent = 0usize;
-
-    for indexed in rows {
-        let row = indexed.row;
-        let at = match spec.time_field {
-            Some(f) => row.get(f).and_then(Value::as_u64),
-            // A sample is stamped with WHEN WE LOOKED. A snapshot with no
-            // clock contributes no sampled point: there is no instant to
-            // attach it to, and absence propagates rather than inventing.
-            None => indexed.collected_at_ms,
-        };
-        let Some(at) = at else {
-            // A row we cannot place in time is COUNTED, not silently
-            // dropped: otherwise an unparsable batch renders as "this AP has
-            // no data", which is a false claim about the log.
-            unparsable_rows += 1;
-            continue;
-        };
-        let reading = (spec.read)(row);
-        if reading.value.is_none() {
-            if reading.denominator.is_some_and(|d| d == 0.0) {
-                zero_denominator += 1;
-            } else if reading.denominator.is_some_and(|d| d < 0.0) {
-                negative_denominator += 1;
-            } else if reading.numerator.is_none() && reading.denominator.is_some() {
-                numerator_absent += 1;
-            } else if reading.missing_term {
-                term_absent += 1;
-            } else if reading.numerator.is_none() && reading.denominator.is_none() {
-                both_terms_absent += 1;
-            }
-        }
-        let observer = spec.observer_field.and_then(|field| {
-            row.get(field)
-                .and_then(Value::as_str)
-                .filter(|value| !value.trim().is_empty())
-        });
-        if spec.observer_field.is_some() && observer.is_none() {
-            observer_absent += 1;
-        }
-        sightings.entry(at).or_default().push(Sighting {
-            from: indexed.from,
-            from_integrity_hash: indexed.from_integrity_hash,
-            collected_at_ms: indexed.collected_at_ms,
-            observer,
-            reading,
-        });
-    }
+    let SubjectAccum {
+        sightings,
+        unparsable_rows,
+        term_absent,
+        numerator_absent,
+        both_terms_absent,
+        zero_denominator,
+        negative_denominator,
+        observer_absent,
+        ..
+    } = acc;
+    let (
+        unparsable_rows,
+        term_absent,
+        numerator_absent,
+        both_terms_absent,
+        zero_denominator,
+        negative_denominator,
+        observer_absent,
+    ) = (
+        *unparsable_rows,
+        *term_absent,
+        *numerator_absent,
+        *both_terms_absent,
+        *zero_denominator,
+        *negative_denominator,
+        *observer_absent,
+    );
 
     // Point spacing, measured rather than assumed. It is bucket width for a
     // vendor source and observation cadence — never coverage — for samples.
@@ -1232,68 +1495,12 @@ fn build_from_indexed_rows(
         _ => None,
     };
 
-    let differs = |a: &Sighting, b: &Sighting| {
-        (
-            a.reading.value.map(f64::to_bits),
-            a.reading.numerator.map(f64::to_bits),
-            a.reading.denominator.map(f64::to_bits),
-        ) != (
-            b.reading.value.map(f64::to_bits),
-            b.reading.numerator.map(f64::to_bits),
-            b.reading.denominator.map(f64::to_bits),
-        ) || a.observer != b.observer
-    };
     let mut points = Vec::new();
     let mut total_points = 0usize;
     let mut unorderable_latest = 0usize;
-    for (at, candidates) in sightings {
-        let revised = candidates.first().is_some_and(|first| {
-            candidates
-                .iter()
-                .skip(1)
-                .any(|candidate| differs(candidate, first))
-        });
-        let latest = if candidates.len() == 1 {
-            candidates.into_iter().next()
-        } else if candidates
-            .iter()
-            .any(|candidate| candidate.collected_at_ms.is_none())
-        {
-            // A missing clock cannot be sorted before or after another
-            // sighting. Choosing the clocked value would silently assume the
-            // clockless artifact was older.
-            None
-        } else {
-            let greatest_clock = candidates
-                .iter()
-                .filter_map(|candidate| candidate.collected_at_ms)
-                .max()
-                .expect("all competing candidates have clocks");
-            let first_maximum = candidates
-                .iter()
-                .find(|candidate| candidate.collected_at_ms == Some(greatest_clock))
-                .expect("the greatest clock came from a candidate");
-            if candidates
-                .iter()
-                .filter(|candidate| candidate.collected_at_ms == Some(greatest_clock))
-                .all(|candidate| !differs(candidate, first_maximum))
-            {
-                // Co-temporal equal readings are observationally equivalent.
-                // Pick one deterministically for provenance; the hash breaks
-                // an identity tie here, never a temporal one.
-                candidates
-                    .into_iter()
-                    .filter(|candidate| candidate.collected_at_ms == Some(greatest_clock))
-                    .max_by(|a, b| {
-                        a.from
-                            .cmp(b.from)
-                            .then_with(|| a.from_integrity_hash.cmp(&b.from_integrity_hash))
-                    })
-            } else {
-                None
-            }
-        };
-        let Some(s) = latest else {
+    for (&at, fold) in sightings {
+        let revised = fold.revised;
+        let Some((snap_id, reading, observer_id)) = fold.resolve_latest() else {
             if selection
                 .as_ref()
                 .is_none_or(|selected| selected.contains(at))
@@ -1302,6 +1509,7 @@ fn build_from_indexed_rows(
             }
             continue;
         };
+        let observer = observer_id.map(|id| observers[id as usize].as_str());
         total_points += 1;
         if selection
             .as_ref()
@@ -1309,12 +1517,11 @@ fn build_from_indexed_rows(
         {
             continue;
         }
-        let (from, from_integrity_hash, seen_at, observer, reading) = (
-            s.from,
-            s.from_integrity_hash,
-            s.collected_at_ms,
-            s.observer,
-            s.reading,
+        let prov = &snaps[snap_id as usize];
+        let (from, from_integrity_hash, seen_at) = (
+            prov.stamp.as_str(),
+            prov.integrity_hash.as_deref(),
+            prov.collected_at_ms,
         );
         // Temporal, from the supplying snapshot's own clock.
         // A sampled reading is complete at its instant: no interval is
@@ -1647,7 +1854,8 @@ pub fn all_specs() -> &'static [&'static MetricSpec] {
 
 /// The spec for a metric name, or `None` if unknown. The CLI's one entry point
 /// to the table, so adding a metric does not mean editing a match in main.rs.
-fn spec_for(metric: &str) -> Option<&'static MetricSpec> {
+/// Look up a registered metric specification by name.
+pub fn spec_for(metric: &str) -> Option<&'static MetricSpec> {
     all_specs().iter().copied().find(|s| s.name == metric)
 }
 

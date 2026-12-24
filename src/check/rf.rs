@@ -6,14 +6,14 @@ use serde_json::{Map, Value};
 
 use crate::fields::{
     Radio, band_of_frequency_mhz, canonical_band, channel_freq_range_mhz_resolved, clients,
-    device_display_names, devices, neighbors, radios, ranges_overlap,
+    device_display_names, devices, neighbors, ranges_overlap,
 };
 
 use super::{
-    CheckReport, Confidence, Evidence, Finding, Indeterminate, RULE_AP_RETRY_SHARE,
-    RULE_CLIENT_RATE, RULE_CLIENT_SIGNAL, Severity, SleClass, Subject, client_subject,
-    confirmed_wired_only_clients, corpus_line, exact_median, format_ap_label, non_blank_subjects,
-    normalize_mac_key, not_measurable_reason, radio_subject, resolve_cotemporal, subject_for,
+    CheckReport, Confidence, Cotemporal, Evidence, Finding, Indeterminate, RULE_AP_RETRY_SHARE,
+    RULE_CLIENT_RATE, RULE_CLIENT_SIGNAL, Severity, SleClass, Subject, client_subject, corpus_line,
+    exact_median, format_ap_label, non_blank_subjects, normalize_mac_key, not_measurable_reason,
+    radio_subject, resolve_cotemporal, subject_for,
 };
 
 /// Clients whose PHY rate is CONCENTRATED at the bottom across many samples.
@@ -30,15 +30,18 @@ use super::{
 ///
 /// It deliberately does NOT claim the client is costing airtime. Airtime needs
 /// bytes and rate over the SAME window, and this build has no such pairing.
-pub(super) fn rule_client_rate(
+pub(super) fn rule_client_rate_from_acc(
     responses: &Map<String, Value>,
     ruleset: &crate::ruleset::Ruleset,
-    history: &[crate::series::SeriesInput],
+    index: &crate::series::SeriesAccumulator<'_>,
+    wired_only: &std::collections::BTreeSet<String>,
+    any_clocked: bool,
+    clocked_wireless_instants: usize,
     report: &mut CheckReport,
 ) {
     let floor = ruleset.thresholds.legacy_rate_kbps();
     let share = ruleset.thresholds.legacy_rate_share();
-    if history.iter().all(|h| h.collected_at_ms.is_none()) {
+    if !any_clocked {
         report.indeterminate.push(Indeterminate {
             rule: RULE_CLIENT_RATE,
             subject: None,
@@ -48,7 +51,6 @@ pub(super) fn rule_client_rate(
         });
         return;
     }
-    let index = crate::series::SeriesIndex::new(history, &crate::series::RATE_SPEC);
     let all_subjects = non_blank_subjects(index.clocked_subjects());
     if all_subjects.is_empty() {
         report.indeterminate.push(Indeterminate {
@@ -60,7 +62,6 @@ pub(super) fn rule_client_rate(
         });
         return;
     }
-    let wired_only = confirmed_wired_only_clients(history);
     let subjects: Vec<&str> = all_subjects
         .into_iter()
         .filter(|mac| !wired_only.contains(&normalize_mac_key(mac)))
@@ -76,36 +77,7 @@ pub(super) fn rule_client_rate(
         return;
     }
 
-    // Count distinct clocked collection instants carrying at least one
-    // wireless/unclassified `stat_sta` subject, stopping as soon as 8 instants
-    // are seen. On a short log (< 8 instants), no subject can reach 8 usable
-    // samples, so emit one corpus-level refusal rather than repeating a 3-line
-    // `INDET` block per connected client.
-    let mut clocked_wireless_instants = std::collections::BTreeSet::new();
-    for input in history {
-        let Some(ts) = input.collected_at_ms else {
-            continue;
-        };
-        if clocked_wireless_instants.contains(&ts) {
-            continue;
-        }
-        let Some(rows) = crate::fields::clients(input.responses) else {
-            continue;
-        };
-        if rows.iter().any(|c| {
-            c.mac
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .is_some_and(|m| !wired_only.contains(&normalize_mac_key(m)))
-        }) {
-            clocked_wireless_instants.insert(ts);
-            if clocked_wireless_instants.len() >= 8 {
-                break;
-            }
-        }
-    }
-    if clocked_wireless_instants.len() < 8 {
+    if clocked_wireless_instants < 8 {
         report.indeterminate.push(Indeterminate {
             rule: RULE_CLIENT_RATE,
             subject: None,
@@ -113,7 +85,7 @@ pub(super) fn rule_client_rate(
                 "fewer than 8 distinct clocked snapshots carry wireless stat/sta rows ({} found; \
                  {} wireless/unclassified subject(s) observed) — too few usable samples to call a \
                  sustained low-rate distribution (needs at least 8; absent, not clean)",
-                clocked_wireless_instants.len(),
+                clocked_wireless_instants,
                 subjects.len()
             ),
         });
@@ -221,48 +193,15 @@ pub(super) fn rule_client_rate(
 /// has a median above the threshold and produces NOTHING. Correct for a rule
 /// about SUSTAINED coverage, wrong for a reader who wanted the tail. The
 /// excursions remain in `series`; a variability rule is a different rule.
-/// Count consecutive newest snapshots where `endpoint` returned HTTP 200 with
-/// `rows == Some(0)` while `active_surface` carried at least one row (Rule 3a:
-/// empty-with-200 on an active network, observed on UniFi Network 11.x).
-fn recent_empty_hourly_count(
-    history: &[crate::series::SeriesInput<'_>],
-    endpoint: &str,
-    active_surface: &str,
-) -> usize {
-    let mut count = 0usize;
-    for input in history.iter().rev() {
-        let empty_ok = input.fetches.iter().any(|f| {
-            f.endpoint == endpoint
-                && matches!(
-                    f.outcome,
-                    crate::log::FetchOutcome::Ok { rows: Some(0), .. }
-                )
-        });
-        let active_non_empty = input.responses.get(active_surface).is_some_and(|v| {
-            v.get("data")
-                .and_then(Value::as_array)
-                .or_else(|| v.as_array())
-                .is_some_and(|rows| !rows.is_empty())
-        });
-        if empty_ok && active_non_empty {
-            count += 1;
-        } else {
-            break;
-        }
-    }
-    count
-}
-
-pub(super) fn rule_client_signal(
+pub(super) fn rule_client_signal_from_acc(
     responses: &Map<String, Value>,
     ruleset: &crate::ruleset::Ruleset,
-    collected_at_ms: Option<u64>,
-    history: &[crate::series::SeriesInput],
+    any_clocked: bool,
+    empty_recent: usize,
+    index: &crate::series::SeriesAccumulator<'_>,
     report: &mut CheckReport,
 ) {
     let threshold = ruleset.thresholds.client_signal_dbm();
-    let any_clocked =
-        collected_at_ms.is_some() || history.iter().any(|h| h.collected_at_ms.is_some());
     if !any_clocked {
         report.indeterminate.push(Indeterminate {
             rule: RULE_CLIENT_SIGNAL,
@@ -274,8 +213,6 @@ pub(super) fn rule_client_signal(
         });
         return;
     }
-    let empty_recent = recent_empty_hourly_count(history, "report_hourly_user", "stat_sta");
-    let index = crate::series::SeriesIndex::new(history, &crate::series::SIGNAL_SPEC);
     let subjects = non_blank_subjects(index.subjects());
     if subjects.is_empty() {
         let mut reason = if responses.contains_key("report_hourly_user") {
@@ -424,19 +361,18 @@ pub(super) fn rule_client_signal(
 /// revision detection, the median — belongs to `series`. This function owns the
 /// threshold, the prose, the falsifier, and the mechanisms it refuses to choose
 /// between.
-pub(super) fn rule_ap_retry_share(
+pub(super) fn rule_ap_retry_share_from_acc(
     responses: &Map<String, Value>,
     ruleset: &crate::ruleset::Ruleset,
-    collected_at_ms: Option<u64>,
-    history: &[crate::series::SeriesInput],
+    any_clocked: bool,
+    empty_recent: usize,
+    index: &crate::series::SeriesAccumulator<'_>,
     report: &mut CheckReport,
 ) {
     let threshold = ruleset.thresholds.ap_retry_pct();
     // Site-level refusals first. The per-subject loop cannot express these,
     // because with no subjects it does not run at all — and silence there would
     // read as "checked, and every AP is fine" (I15).
-    let any_clocked =
-        collected_at_ms.is_some() || history.iter().any(|h| h.collected_at_ms.is_some());
     if !any_clocked {
         report.indeterminate.push(Indeterminate {
             rule: RULE_AP_RETRY_SHARE,
@@ -448,8 +384,6 @@ pub(super) fn rule_ap_retry_share(
         });
         return;
     }
-    let empty_recent = recent_empty_hourly_count(history, "report_hourly_ap", "stat_device");
-    let index = crate::series::SeriesIndex::new(history, &crate::series::RETRY_SPEC);
     let subjects = non_blank_subjects(index.subjects());
     if subjects.is_empty() {
         let present = responses.contains_key("report_hourly_ap");
@@ -594,100 +528,60 @@ pub(super) const RULE_AIRTIME_NOT_SELF: &str = "capacity.airtime_not_self_sustai
 /// Decomposes own-site co-channel sibling AP self-airtime when sibling APs share
 /// `(band, channel)` in the same snapshot, never coalescing missing fields or
 /// clamping negative residuals to 0 (I6a).
-pub(super) fn rule_airtime_not_self_sustained(
-    ruleset: &crate::ruleset::Ruleset,
-    history: &[crate::series::SeriesInput],
-    report: &mut CheckReport,
-) {
-    const MIN_SAMPLES: usize = 6;
+struct AirtimeSample {
+    ts_ms: u64,
+    stamp_id: u32,
+    channel: Option<u16>,
+    width_mhz: Option<u16>,
+    not_self: f64,
+    cu_total: f64,
+    cu_self_rx: f64,
+    cu_self_tx: f64,
+    own_site_cochannel_self: Option<f64>,
+    sibling_cochannel_count: usize,
+    mesh_sibling_cochannel: bool,
+}
 
-    struct AirtimeSample<'a> {
-        ts_ms: u64,
-        stamp: &'a str,
-        channel: Option<u16>,
-        width_mhz: Option<u16>,
-        not_self: f64,
-        cu_total: f64,
-        cu_self_rx: f64,
-        cu_self_tx: f64,
-        own_site_cochannel_self: Option<f64>,
-        sibling_cochannel_count: usize,
-        mesh_sibling_cochannel: bool,
+impl PartialEq for AirtimeSample {
+    fn eq(&self, other: &Self) -> bool {
+        self.channel == other.channel
+            && self.width_mhz == other.width_mhz
+            && self.not_self.to_bits() == other.not_self.to_bits()
+            && self.cu_total.to_bits() == other.cu_total.to_bits()
+            && self.cu_self_rx.to_bits() == other.cu_self_rx.to_bits()
+            && self.cu_self_tx.to_bits() == other.cu_self_tx.to_bits()
+            && self.own_site_cochannel_self.map(f64::to_bits)
+                == other.own_site_cochannel_self.map(f64::to_bits)
+            && self.sibling_cochannel_count == other.sibling_cochannel_count
+            && self.mesh_sibling_cochannel == other.mesh_sibling_cochannel
     }
+}
 
-    impl PartialEq for AirtimeSample<'_> {
-        fn eq(&self, other: &Self) -> bool {
-            self.channel == other.channel
-                && self.width_mhz == other.width_mhz
-                && self.not_self.to_bits() == other.not_self.to_bits()
-                && self.cu_total.to_bits() == other.cu_total.to_bits()
-                && self.cu_self_rx.to_bits() == other.cu_self_rx.to_bits()
-                && self.cu_self_tx.to_bits() == other.cu_self_tx.to_bits()
-                && self.own_site_cochannel_self.map(f64::to_bits)
-                    == other.own_site_cochannel_self.map(f64::to_bits)
-                && self.sibling_cochannel_count == other.sibling_cochannel_count
-                && self.mesh_sibling_cochannel == other.mesh_sibling_cochannel
-        }
-    }
+#[derive(PartialEq)]
+enum AirtimeObs {
+    Sample(AirtimeSample),
+    MissingCu,
+    NegativeResidual,
+}
 
-    #[derive(PartialEq)]
-    enum AirtimeObs<'a> {
-        Sample(AirtimeSample<'a>),
-        MissingCu,
-        NegativeResidual,
-    }
+struct RadioAirtimeAcc {
+    latest_ts_ms: u64,
+    latest_radio: Radio,
+    operating_channel: Option<u16>,
+    operating_width_mhz: Option<u16>,
+    obs_by_ts: std::collections::BTreeMap<u64, Cotemporal<AirtimeObs>>,
+}
 
-    struct RadioAcc<'a> {
-        latest_radio: Radio,
-        operating_channel: Option<u16>,
-        operating_width_mhz: Option<u16>,
-        obs_by_ts: std::collections::BTreeMap<u64, Vec<AirtimeObs<'a>>>,
-    }
+#[derive(Default)]
+pub(super) struct AirtimeNotSelfAcc {
+    clocked_snap_count: usize,
+    by_radio:
+        std::collections::BTreeMap<(String, String, Option<u16>, Option<u16>), RadioAirtimeAcc>,
+}
 
-    fn format_rf_vantage(channel: Option<u16>, width_mhz: Option<u16>) -> String {
-        match (channel, width_mhz) {
-            (Some(ch), Some(bw)) => format!("channel {ch} @ {bw} MHz"),
-            (Some(ch), None) => format!("channel {ch} (width unreported)"),
-            (None, Some(bw)) => format!("channel unreported @ {bw} MHz"),
-            (None, None) => "channel/width unreported".to_string(),
-        }
-    }
-
-    let threshold = ruleset.thresholds.airtime_not_self_pct();
-    let mut clocked_snaps: Vec<(u64, &str, Vec<Radio>)> = Vec::new();
-    for input in history {
-        let Some(ts_ms) = input.collected_at_ms else {
-            continue;
-        };
-        if let Some(snap_radios) = radios(input.responses) {
-            clocked_snaps.push((ts_ms, input.stamp, snap_radios));
-        }
-    }
-    clocked_snaps.sort_by_key(|(ts, _, _)| *ts);
-
-    if clocked_snaps.len() < MIN_SAMPLES {
-        report.indeterminate.push(Indeterminate {
-            rule: RULE_AIRTIME_NOT_SELF,
-            subject: None,
-            reason: format!(
-                "fewer than {MIN_SAMPLES} clocked stat/device snapshots ({} available) — \
-                 sustained non-self airtime requires at least {MIN_SAMPLES} clocked observations; \
-                 absent or insufficient history, not clean",
-                clocked_snaps.len()
-            ),
-        });
-        return;
-    }
-
-    // Partition by (device.mac, radio_key, operating_channel, operating_width_mhz)
-    // so moving an AP between RF channels or widths never pools two different
-    // RF vantages into one median (AGENTS.md Rule 5).
-    let mut by_radio: std::collections::BTreeMap<
-        (String, String, Option<u16>, Option<u16>),
-        RadioAcc<'_>,
-    > = std::collections::BTreeMap::new();
-
-    for (ts_ms, stamp, snap_radios) in &clocked_snaps {
+impl AirtimeNotSelfAcc {
+    pub(super) fn push(&mut self, ts_ms: u64, stamp_id: u32, snap_radios: &[Radio]) {
+        self.clocked_snap_count += 1;
         for radio in snap_radios {
             let radio_key = radio
                 .stats
@@ -701,47 +595,40 @@ pub(super) fn rule_airtime_not_self_sustained(
             };
             let operating_channel = radio.stats.as_ref().and_then(|s| s.channel);
             let operating_width_mhz = radio.stats.as_ref().and_then(|s| s.width_mhz);
-            let entry = by_radio
+            let entry = self
+                .by_radio
                 .entry((
                     radio.device.mac.clone(),
                     radio_key,
                     operating_channel,
                     operating_width_mhz,
                 ))
-                .or_insert_with(|| RadioAcc {
+                .or_insert_with(|| RadioAirtimeAcc {
+                    latest_ts_ms: ts_ms,
                     latest_radio: radio.clone(),
                     operating_channel,
                     operating_width_mhz,
                     obs_by_ts: std::collections::BTreeMap::new(),
                 });
-            entry.latest_radio = radio.clone();
+            if ts_ms >= entry.latest_ts_ms {
+                entry.latest_ts_ms = ts_ms;
+                entry.latest_radio = radio.clone();
+            }
 
             let Some(stats) = &radio.stats else {
-                entry
-                    .obs_by_ts
-                    .entry(*ts_ms)
-                    .or_default()
-                    .push(AirtimeObs::MissingCu);
+                Cotemporal::push(&mut entry.obs_by_ts, ts_ms, AirtimeObs::MissingCu);
                 continue;
             };
             let (Some(cu_total), Some(cu_self_rx), Some(cu_self_tx)) =
                 (stats.cu_total, stats.cu_self_rx, stats.cu_self_tx)
             else {
-                entry
-                    .obs_by_ts
-                    .entry(*ts_ms)
-                    .or_default()
-                    .push(AirtimeObs::MissingCu);
+                Cotemporal::push(&mut entry.obs_by_ts, ts_ms, AirtimeObs::MissingCu);
                 continue;
             };
             let Some(not_self) = stats.airtime_not_self() else {
                 // I6a: cu_total - cu_self_rx - cu_self_tx < 0 yields None,
                 // counted explicitly and NEVER clamped to 0.
-                entry
-                    .obs_by_ts
-                    .entry(*ts_ms)
-                    .or_default()
-                    .push(AirtimeObs::NegativeResidual);
+                Cotemporal::push(&mut entry.obs_by_ts, ts_ms, AirtimeObs::NegativeResidual);
                 continue;
             };
 
@@ -806,13 +693,12 @@ pub(super) fn rule_airtime_not_self_sustained(
                     _ => (None, 0, false),
                 };
 
-            entry
-                .obs_by_ts
-                .entry(*ts_ms)
-                .or_default()
-                .push(AirtimeObs::Sample(AirtimeSample {
-                    ts_ms: *ts_ms,
-                    stamp,
+            Cotemporal::push(
+                &mut entry.obs_by_ts,
+                ts_ms,
+                AirtimeObs::Sample(AirtimeSample {
+                    ts_ms,
+                    stamp_id,
                     channel: operating_channel,
                     width_mhz: operating_width_mhz,
                     not_self: not_self.value(),
@@ -822,229 +708,264 @@ pub(super) fn rule_airtime_not_self_sustained(
                     own_site_cochannel_self,
                     sibling_cochannel_count,
                     mesh_sibling_cochannel,
-                }));
+                }),
+            );
         }
     }
 
-    if by_radio.is_empty() {
-        report.indeterminate.push(Indeterminate {
-            rule: RULE_AIRTIME_NOT_SELF,
-            subject: None,
-            reason: format!(
-                "clocked stat/device snapshots ({} available) carried no identifiable radio \
-                 entries — sustained non-self airtime unknowable",
-                clocked_snaps.len()
-            ),
-        });
-        return;
-    }
+    pub(super) fn finish(
+        self,
+        stamps: &[String],
+        ruleset: &crate::ruleset::Ruleset,
+        report: &mut CheckReport,
+    ) {
+        const MIN_SAMPLES: usize = 6;
 
-    let mut evaluated_any = false;
-    for acc in by_radio.into_values() {
-        let subject = radio_subject(&acc.latest_radio);
-        let vantage = format_rf_vantage(acc.operating_channel, acc.operating_width_mhz);
-        let (resolved, unorderable_conflicts) = resolve_cotemporal(acc.obs_by_ts);
-        let mut samples = Vec::new();
-        let mut negative_residual_count = 0usize;
-        let mut missing_cu_count = 0usize;
-        for (_, obs) in resolved {
-            match obs {
-                AirtimeObs::Sample(sample) => samples.push(sample),
-                AirtimeObs::NegativeResidual => negative_residual_count += 1,
-                AirtimeObs::MissingCu => missing_cu_count += 1,
+        fn format_rf_vantage(channel: Option<u16>, width_mhz: Option<u16>) -> String {
+            match (channel, width_mhz) {
+                (Some(ch), Some(bw)) => format!("channel {ch} @ {bw} MHz"),
+                (Some(ch), None) => format!("channel {ch} (width unreported)"),
+                (None, Some(bw)) => format!("channel unreported @ {bw} MHz"),
+                (None, None) => "channel/width unreported".to_string(),
             }
         }
-        if samples.len() < MIN_SAMPLES {
-            let conflict_note = if unorderable_conflicts > 0 {
-                format!(
-                    "; {unorderable_conflicts} co-temporal timestamp(s) dropped as unorderable \
-                     due to conflicting values"
-                )
-            } else {
-                String::new()
-            };
+
+        let threshold = ruleset.thresholds.airtime_not_self_pct();
+        let clocked_snap_count = self.clocked_snap_count;
+        if clocked_snap_count < MIN_SAMPLES {
             report.indeterminate.push(Indeterminate {
                 rule: RULE_AIRTIME_NOT_SELF,
-                subject: Some(subject),
+                subject: None,
                 reason: format!(
-                    "too few usable airtime_not_self samples on {vantage}: {} of {MIN_SAMPLES} \
-                     required across {} clocked stat/device snapshots ({negative_residual_count} \
-                     excluded for negative cu_total - cu_self_rx - cu_self_tx residual, \
-                     not clamped to 0; {missing_cu_count} missing cu_* fields{conflict_note})",
-                    samples.len(),
-                    clocked_snaps.len(),
+                    "fewer than {MIN_SAMPLES} clocked stat/device snapshots ({} available) — \
+                     sustained non-self airtime requires at least {MIN_SAMPLES} clocked observations; \
+                     absent or insufficient history, not clean",
+                    clocked_snap_count
                 ),
             });
-            continue;
+            return;
         }
-        evaluated_any = true;
 
-        let not_self_vals: Vec<f64> = samples.iter().map(|s| s.not_self).collect();
-        let med_not_self = exact_median(&not_self_vals);
-        if med_not_self < threshold {
-            if unorderable_conflicts > 0 {
+        let by_radio = self.by_radio;
+        if by_radio.is_empty() {
+            report.indeterminate.push(Indeterminate {
+                rule: RULE_AIRTIME_NOT_SELF,
+                subject: None,
+                reason: format!(
+                    "clocked stat/device snapshots ({} available) carried no identifiable radio \
+                     entries — sustained non-self airtime unknowable",
+                    clocked_snap_count
+                ),
+            });
+            return;
+        }
+
+        let mut evaluated_any = false;
+        for acc in by_radio.into_values() {
+            let subject = radio_subject(&acc.latest_radio);
+            let vantage = format_rf_vantage(acc.operating_channel, acc.operating_width_mhz);
+            let (resolved, unorderable_conflicts) = resolve_cotemporal(acc.obs_by_ts);
+            let mut samples = Vec::new();
+            let mut negative_residual_count = 0usize;
+            let mut missing_cu_count = 0usize;
+            for (_, obs) in resolved {
+                match obs {
+                    AirtimeObs::Sample(sample) => samples.push(sample),
+                    AirtimeObs::NegativeResidual => negative_residual_count += 1,
+                    AirtimeObs::MissingCu => missing_cu_count += 1,
+                }
+            }
+            if samples.len() < MIN_SAMPLES {
+                let conflict_note = if unorderable_conflicts > 0 {
+                    format!(
+                        "; {unorderable_conflicts} co-temporal timestamp(s) dropped as unorderable \
+                     due to conflicting values"
+                    )
+                } else {
+                    String::new()
+                };
                 report.indeterminate.push(Indeterminate {
                     rule: RULE_AIRTIME_NOT_SELF,
                     subject: Some(subject),
                     reason: format!(
-                        "{unorderable_conflicts} co-temporal timestamp(s) on {vantage} had \
-                         conflicting airtime observations and were dropped as unorderable"
+                        "too few usable airtime_not_self samples on {vantage}: {} of {MIN_SAMPLES} \
+                     required across {} clocked stat/device snapshots ({negative_residual_count} \
+                     excluded for negative cu_total - cu_self_rx - cu_self_tx residual, \
+                     not clamped to 0; {missing_cu_count} missing cu_* fields{conflict_note})",
+                        samples.len(),
+                        clocked_snap_count,
                     ),
                 });
+                continue;
             }
-            continue;
-        }
+            evaluated_any = true;
 
-        let cu_total_vals: Vec<f64> = samples.iter().map(|s| s.cu_total).collect();
-        let cu_self_rx_vals: Vec<f64> = samples.iter().map(|s| s.cu_self_rx).collect();
-        let cu_self_tx_vals: Vec<f64> = samples.iter().map(|s| s.cu_self_tx).collect();
-        let med_cu_total = exact_median(&cu_total_vals);
-        let med_cu_self_rx = exact_median(&cu_self_rx_vals);
-        let med_cu_self_tx = exact_median(&cu_self_tx_vals);
+            let not_self_vals: Vec<f64> = samples.iter().map(|s| s.not_self).collect();
+            let med_not_self = exact_median(&not_self_vals);
+            if med_not_self < threshold {
+                if unorderable_conflicts > 0 {
+                    report.indeterminate.push(Indeterminate {
+                        rule: RULE_AIRTIME_NOT_SELF,
+                        subject: Some(subject),
+                        reason: format!(
+                            "{unorderable_conflicts} co-temporal timestamp(s) on {vantage} had \
+                         conflicting airtime observations and were dropped as unorderable"
+                        ),
+                    });
+                }
+                continue;
+            }
 
-        let first = samples.first().expect("samples >= MIN_SAMPLES");
-        let last = samples.last().expect("samples >= MIN_SAMPLES");
-        let sample_vantage = format_rf_vantage(first.channel, first.width_mhz);
-        let window = acc
-            .latest_radio
-            .stats
-            .as_ref()
-            .map(|s| s.cu_window())
-            .unwrap_or(crate::types::Window::Unknown);
+            let cu_total_vals: Vec<f64> = samples.iter().map(|s| s.cu_total).collect();
+            let cu_self_rx_vals: Vec<f64> = samples.iter().map(|s| s.cu_self_rx).collect();
+            let cu_self_tx_vals: Vec<f64> = samples.iter().map(|s| s.cu_self_tx).collect();
+            let med_cu_total = exact_median(&cu_total_vals);
+            let med_cu_self_rx = exact_median(&cu_self_rx_vals);
+            let med_cu_self_tx = exact_median(&cu_self_tx_vals);
 
-        // Own-site co-channel decomposition summary.
-        let any_siblings = samples.iter().any(|s| s.sibling_cochannel_count > 0);
-        let any_mesh = samples.iter().any(|s| s.mesh_sibling_cochannel);
-        let complete_coch: Vec<(f64, f64)> = samples
-            .iter()
-            .filter_map(|s| s.own_site_cochannel_self.map(|own| (s.not_self, own)))
-            .collect();
-        let mesh_note = if any_mesh {
-            "; co-channel sharing with a wireless mesh parent/child is structural; WARNING: \
+            let first = samples.first().expect("samples >= MIN_SAMPLES");
+            let last = samples.last().expect("samples >= MIN_SAMPLES");
+            let sample_vantage = format_rf_vantage(first.channel, first.width_mhz);
+            let window = acc
+                .latest_radio
+                .stats
+                .as_ref()
+                .map(|s| s.cu_window())
+                .unwrap_or(crate::types::Window::Unknown);
+
+            // Own-site co-channel decomposition summary.
+            let any_siblings = samples.iter().any(|s| s.sibling_cochannel_count > 0);
+            let any_mesh = samples.iter().any(|s| s.mesh_sibling_cochannel);
+            let complete_coch: Vec<(f64, f64)> = samples
+                .iter()
+                .filter_map(|s| s.own_site_cochannel_self.map(|own| (s.not_self, own)))
+                .collect();
+            let mesh_note = if any_mesh {
+                "; co-channel sharing with a wireless mesh parent/child is structural; WARNING: \
              wireless mesh parent/child backhaul airtime is counted in BOTH radios' cu_self_*, \
              so subtracting sibling cu_self_* double-counts mesh backhaul"
-        } else {
-            ""
-        };
-        let cochannel_desc = if complete_coch.is_empty() {
-            format!(
-                "unavailable in all {} usable snapshot(s) (missing band/channel or sibling \
+            } else {
+                ""
+            };
+            let cochannel_desc = if complete_coch.is_empty() {
+                format!(
+                    "unavailable in all {} usable snapshot(s) (missing band/channel or sibling \
                  cu_self_* fields; never coalesced to 0){mesh_note}",
-                samples.len()
-            )
-        } else if !any_siblings && complete_coch.len() == samples.len() {
-            format!(
-                "0 own-site siblings on the same primary channel across all {} usable snapshot(s) \
+                    samples.len()
+                )
+            } else if !any_siblings && complete_coch.len() == samples.len() {
+                format!(
+                    "0 own-site siblings on the same primary channel across all {} usable snapshot(s) \
                  (bonded 40/80/160/320 MHz or adjacent-channel siblings with different primary \
                  channels are not excluded)",
-                samples.len()
-            )
-        } else {
-            let own_vals: Vec<f64> = complete_coch.iter().map(|(_, own)| *own).collect();
-            let med_own = exact_median(&own_vals);
-            let mut nonneg_unattrib = Vec::new();
-            let mut neg_unattrib = 0usize;
-            for (ns, own) in &complete_coch {
-                let diff = ns - own;
-                if diff < 0.0 {
-                    neg_unattrib += 1;
-                } else {
-                    nonneg_unattrib.push(diff);
-                }
-            }
-            let partial_note = if complete_coch.len() < samples.len() {
-                format!(
-                    " (computed over {} of {} usable snapshots with complete sibling cu_self_* \
-                     data; missing sibling fields never coalesced to 0)",
-                    complete_coch.len(),
                     samples.len()
                 )
             } else {
-                String::new()
-            };
-            if neg_unattrib == 0 {
-                let med_unattrib = exact_median(&nonneg_unattrib);
-                format!(
-                    "median own-site same-primary-channel sibling cu_self_* sum {med_own:.1}% \
+                let own_vals: Vec<f64> = complete_coch.iter().map(|(_, own)| *own).collect();
+                let med_own = exact_median(&own_vals);
+                let mut nonneg_unattrib = Vec::new();
+                let mut neg_unattrib = 0usize;
+                for (ns, own) in &complete_coch {
+                    let diff = ns - own;
+                    if diff < 0.0 {
+                        neg_unattrib += 1;
+                    } else {
+                        nonneg_unattrib.push(diff);
+                    }
+                }
+                let partial_note = if complete_coch.len() < samples.len() {
+                    format!(
+                        " (computed over {} of {} usable snapshots with complete sibling cu_self_* \
+                     data; missing sibling fields never coalesced to 0)",
+                        complete_coch.len(),
+                        samples.len()
+                    )
+                } else {
+                    String::new()
+                };
+                if neg_unattrib == 0 {
+                    let med_unattrib = exact_median(&nonneg_unattrib);
+                    format!(
+                        "median own-site same-primary-channel sibling cu_self_* sum {med_own:.1}% \
                      (upper bound on possible own-site primary-channel contribution assuming 100% \
                      mutual CCA audibility at -82 dBm and zero hidden-client/spatial-reuse \
                      effects); median residual (not_self - own) {med_unattrib:.1}% (lower bound \
                      on external/unattributed airtime){partial_note}{mesh_note}"
-                )
-            } else {
-                format!(
-                    "median own-site same-primary-channel sibling cu_self_* sum {med_own:.1}% \
+                    )
+                } else {
+                    format!(
+                        "median own-site same-primary-channel sibling cu_self_* sum {med_own:.1}% \
                      (upper bound on possible own-site primary-channel contribution assuming 100% \
                      mutual CCA audibility at -82 dBm and zero hidden-client/spatial-reuse \
                      effects); lower-bound external/unattributed residual (not_self - own) went \
                      negative in {neg_unattrib} of {} snapshot(s) (not clamped to 0 — different \
                      AP RF vantages, imperfect mutual audibility, spatial reuse, or integer \
                      rounding){partial_note}{mesh_note}",
-                    complete_coch.len()
-                )
-            }
-        };
+                        complete_coch.len()
+                    )
+                }
+            };
 
-        let mut rest = vec![
-            Evidence::at(
-                "operating vantage (channel / width)",
-                sample_vantage.clone(),
-                "stat_device",
-            ),
-            Evidence::at(
-                "raw medians (cu_total / cu_self_rx / cu_self_tx)",
-                format!("{med_cu_total:.1}% / {med_cu_self_rx:.1}% / {med_cu_self_tx:.1}%"),
-                "stat_device",
-            ),
-            Evidence::at(
-                "own-site co-channel decomposition",
-                cochannel_desc,
-                "stat_device",
-            ),
-            Evidence::at(
-                "window span",
-                format!(
-                    "{} .. {} ({} usable samples; {} -> {})",
-                    crate::quiet::fmt_utc_ms_exact(first.ts_ms),
-                    crate::quiet::fmt_utc_ms_exact(last.ts_ms),
-                    samples.len(),
-                    first.stamp,
-                    last.stamp
+            let mut rest = vec![
+                Evidence::at(
+                    "operating vantage (channel / width)",
+                    sample_vantage.clone(),
+                    "stat_device",
                 ),
-                "stat_device",
-            ),
-            Evidence::at(
-                "threshold in force (thresholds.airtime_not_self_pct)",
-                format!("{threshold:.1}% (Assumed/Sourced policy)"),
-                "config",
-            ),
-            Evidence::at(
-                "trailing-average window",
-                format!(
-                    "{window:?}: radio_table_stats.cu_* trailing-average window is undocumented \
+                Evidence::at(
+                    "raw medians (cu_total / cu_self_rx / cu_self_tx)",
+                    format!("{med_cu_total:.1}% / {med_cu_self_rx:.1}% / {med_cu_self_tx:.1}%"),
+                    "stat_device",
+                ),
+                Evidence::at(
+                    "own-site co-channel decomposition",
+                    cochannel_desc,
+                    "stat_device",
+                ),
+                Evidence::at(
+                    "window span",
+                    format!(
+                        "{} .. {} ({} usable samples; {} -> {})",
+                        crate::quiet::fmt_utc_ms_exact(first.ts_ms),
+                        crate::quiet::fmt_utc_ms_exact(last.ts_ms),
+                        samples.len(),
+                        stamps[first.stamp_id as usize],
+                        stamps[last.stamp_id as usize]
+                    ),
+                    "stat_device",
+                ),
+                Evidence::at(
+                    "threshold in force (thresholds.airtime_not_self_pct)",
+                    format!("{threshold:.1}% (Assumed/Sourced policy)"),
+                    "config",
+                ),
+                Evidence::at(
+                    "trailing-average window",
+                    format!(
+                        "{window:?}: radio_table_stats.cu_* trailing-average window is undocumented \
                      by Ubiquiti; multi-snapshot median corroboration is strictly Info/Low and \
                      never a standalone verdict"
+                    ),
+                    "stat_device",
                 ),
-                "stat_device",
-            ),
-            Evidence::at(
-                "CCA sensitivity bias",
-                "802.11 CCA senses co-channel Wi-Fi from ~-82 dBm but adjacent-channel and \
+                Evidence::at(
+                    "CCA sensitivity bias",
+                    "802.11 CCA senses co-channel Wi-Fi from ~-82 dBm but adjacent-channel and \
                  non-Wi-Fi energy only from ~-62 dBm, so this metric systematically under-counts \
                  non-Wi-Fi interference (which shows up as retries instead)"
-                    .to_string(),
-                "reasoned",
-            ),
-            Evidence::at(
-                "metric independence",
-                "cu_total, cu_self_rx, cu_self_tx, and airtime_not_self are arithmetically \
+                        .to_string(),
+                    "reasoned",
+                ),
+                Evidence::at(
+                    "metric independence",
+                    "cu_total, cu_self_rx, cu_self_tx, and airtime_not_self are arithmetically \
                  dependent — one underlying observation, not independent findings"
-                    .to_string(),
-                "check",
-            ),
-        ];
-        if negative_residual_count > 0 {
-            rest.push(Evidence::at(
+                        .to_string(),
+                    "check",
+                ),
+            ];
+            if negative_residual_count > 0 {
+                rest.push(Evidence::at(
                 "negative residuals excluded",
                 format!(
                     "{negative_residual_count} snapshot(s) had cu_total - cu_self_rx - cu_self_tx \
@@ -1052,26 +973,26 @@ pub(super) fn rule_airtime_not_self_sustained(
                 ),
                 "stat_device",
             ));
-        }
-        if unorderable_conflicts > 0 {
-            rest.push(Evidence::at(
-                "co-temporal conflicts dropped",
-                format!(
-                    "{unorderable_conflicts} timestamp(s) had conflicting co-temporal airtime \
+            }
+            if unorderable_conflicts > 0 {
+                rest.push(Evidence::at(
+                    "co-temporal conflicts dropped",
+                    format!(
+                        "{unorderable_conflicts} timestamp(s) had conflicting co-temporal airtime \
                      observations and were dropped as unorderable"
-                ),
-                "series",
-            ));
-        }
+                    ),
+                    "series",
+                ));
+            }
 
-        report.findings.push(Finding::new(
-            RULE_AIRTIME_NOT_SELF,
-            SleClass::Capacity,
-            Severity::Info,
-            Confidence::Low,
-            subject,
-            format!(
-                "sustained non-self channel airtime on {sample_vantage}: median \
+            report.findings.push(Finding::new(
+                RULE_AIRTIME_NOT_SELF,
+                SleClass::Capacity,
+                Severity::Info,
+                Confidence::Low,
+                subject,
+                format!(
+                    "sustained non-self channel airtime on {sample_vantage}: median \
                  {med_not_self:.1}% across {} clocked snapshots (threshold {threshold:.1}%; raw \
                  medians cu_total={med_cu_total:.1}%, cu_self_rx={med_cu_self_rx:.1}%, \
                  cu_self_tx={med_cu_self_tx:.1}%). Corroboration only (Window::Unknown; \
@@ -1079,23 +1000,24 @@ pub(super) fn rule_airtime_not_self_sustained(
                  window, and CCA (-82 dBm Wi-Fi vs -62 dBm non-Wi-Fi) under-counts non-Wi-Fi \
                  energy. Consistent with own-site co-channel AP traffic, neighboring Wi-Fi BSSs, \
                  or high-duty-cycle non-Wi-Fi energy — and THIS MEASUREMENT CANNOT TELL THEM APART",
-                samples.len()
-            ),
-            Evidence::at(
-                "median airtime_not_self",
-                format!("{med_not_self:.1}% ({} samples)", samples.len()),
-                "stat_device",
-            ),
-            rest,
-            "compare `cu_total` and `airtime_not_self` on a sibling radio operating on a \
+                    samples.len()
+                ),
+                Evidence::at(
+                    "median airtime_not_self",
+                    format!("{med_not_self:.1}% ({} samples)", samples.len()),
+                    "stat_device",
+                ),
+                rest,
+                "compare `cu_total` and `airtime_not_self` on a sibling radio operating on a \
              different channel in the same band, or measure during an off-peak quiet window to \
              separate neighboring Wi-Fi traffic from continuous non-Wi-Fi duty cycle"
-                .to_string(),
-        ));
-    }
+                    .to_string(),
+            ));
+        }
 
-    if evaluated_any {
-        report.rules_evaluated.insert(RULE_AIRTIME_NOT_SELF);
+        if evaluated_any {
+            report.rules_evaluated.insert(RULE_AIRTIME_NOT_SELF);
+        }
     }
 }
 
@@ -2007,64 +1929,39 @@ pub(super) const RULE_RADIO_TX_RETRY_SUSTAINED: &str = "capacity.radio_tx_retry_
 /// average (`Window::Unknown`) and must never be the sole basis for a `Warn`
 /// verdict. Continues operating on UniFi 11.x even when `stat/report/hourly.ap`
 /// returns empty.
-pub(super) fn rule_radio_tx_retry_sustained(
-    ruleset: &crate::ruleset::Ruleset,
-    history: &[crate::series::SeriesInput],
-    report: &mut CheckReport,
-) {
-    const MIN_SAMPLES: usize = 6;
+struct RetrySample {
+    ts_ms: u64,
+    stamp_id: u32,
+    pct: f64,
+}
 
-    struct RetrySample<'a> {
-        ts_ms: u64,
-        stamp: &'a str,
-        pct: f64,
+impl PartialEq for RetrySample {
+    fn eq(&self, other: &Self) -> bool {
+        self.pct.to_bits() == other.pct.to_bits()
     }
+}
 
-    impl PartialEq for RetrySample<'_> {
-        fn eq(&self, other: &Self) -> bool {
-            self.pct.to_bits() == other.pct.to_bits()
-        }
-    }
+#[derive(PartialEq)]
+enum RetryObs {
+    Sample(RetrySample),
+    Missing,
+}
 
-    #[derive(PartialEq)]
-    enum RetryObs<'a> {
-        Sample(RetrySample<'a>),
-        Missing,
-    }
+struct RadioRetryEntry {
+    latest_ts_ms: u64,
+    latest_radio: Radio,
+    obs_by_ts: BTreeMap<u64, Cotemporal<RetryObs>>,
+}
 
-    struct RadioRetryAcc<'a> {
-        latest_radio: Radio,
-        obs_by_ts: BTreeMap<u64, Vec<RetryObs<'a>>>,
-    }
+#[derive(Default)]
+pub(super) struct RadioTxRetryAcc {
+    clocked_snap_count: usize,
+    by_radio: BTreeMap<(String, String), RadioRetryEntry>,
+}
 
-    let threshold = ruleset.thresholds.ap_retry_pct();
-    let mut clocked_snaps: Vec<(u64, &str, Vec<Radio>)> = Vec::new();
-    for input in history {
-        let Some(ts_ms) = input.collected_at_ms else {
-            continue;
-        };
-        if let Some(snap_radios) = radios(input.responses) {
-            clocked_snaps.push((ts_ms, input.stamp, snap_radios));
-        }
-    }
-    clocked_snaps.sort_by_key(|(ts, _, _)| *ts);
-
-    if clocked_snaps.len() < MIN_SAMPLES {
-        report.indeterminate.push(Indeterminate {
-            rule: RULE_RADIO_TX_RETRY_SUSTAINED,
-            subject: None,
-            reason: format!(
-                "fewer than {MIN_SAMPLES} clocked stat/device snapshots ({} available) — \
-                 sustained per-radio TX retry requires at least {MIN_SAMPLES} clocked \
-                 observations; absent or insufficient history, not clean",
-                clocked_snaps.len()
-            ),
-        });
-        return;
-    }
-
-    let mut by_radio: BTreeMap<(String, String), RadioRetryAcc<'_>> = BTreeMap::new();
-    for (ts_ms, stamp, snap_radios) in &clocked_snaps {
+impl RadioTxRetryAcc {
+    pub(super) fn push(&mut self, ts_ms: u64, stamp_id: u32, snap_radios: &[Radio]) {
+        self.clocked_snap_count += 1;
         for radio in snap_radios {
             let radio_key = radio
                 .stats
@@ -2076,72 +1973,98 @@ pub(super) fn rule_radio_tx_retry_sustained(
             let Some(radio_key) = radio_key else {
                 continue;
             };
-            let entry = by_radio
+            let entry = self
+                .by_radio
                 .entry((radio.device.mac.clone(), radio_key))
-                .or_insert_with(|| RadioRetryAcc {
+                .or_insert_with(|| RadioRetryEntry {
+                    latest_ts_ms: ts_ms,
                     latest_radio: radio.clone(),
                     obs_by_ts: BTreeMap::new(),
                 });
-            entry.latest_radio = radio.clone();
+            if ts_ms >= entry.latest_ts_ms {
+                entry.latest_ts_ms = ts_ms;
+                entry.latest_radio = radio.clone();
+            }
 
             match radio.stats.as_ref().and_then(|s| s.tx_retries_pct) {
                 Some(pct) => {
-                    entry
-                        .obs_by_ts
-                        .entry(*ts_ms)
-                        .or_default()
-                        .push(RetryObs::Sample(RetrySample {
-                            ts_ms: *ts_ms,
-                            stamp,
+                    Cotemporal::push(
+                        &mut entry.obs_by_ts,
+                        ts_ms,
+                        RetryObs::Sample(RetrySample {
+                            ts_ms,
+                            stamp_id,
                             pct: pct.value(),
-                        }));
+                        }),
+                    );
                 }
                 None => {
-                    entry
-                        .obs_by_ts
-                        .entry(*ts_ms)
-                        .or_default()
-                        .push(RetryObs::Missing);
+                    Cotemporal::push(&mut entry.obs_by_ts, ts_ms, RetryObs::Missing);
                 }
             }
         }
     }
 
-    if by_radio.is_empty() {
-        report.indeterminate.push(Indeterminate {
-            rule: RULE_RADIO_TX_RETRY_SUSTAINED,
-            subject: None,
-            reason: format!(
-                "clocked stat/device snapshots ({} available) carried no identifiable radio \
-                 entries — sustained per-radio TX retry unknowable",
-                clocked_snaps.len()
-            ),
-        });
-        return;
-    }
+    pub(super) fn finish(
+        self,
+        stamps: &[String],
+        ruleset: &crate::ruleset::Ruleset,
+        report: &mut CheckReport,
+    ) {
+        const MIN_SAMPLES: usize = 6;
+        let threshold = ruleset.thresholds.ap_retry_pct();
+        let clocked_snap_count = self.clocked_snap_count;
 
-    let mut evaluated_any = false;
-    for acc in by_radio.into_values() {
-        let subject = radio_subject(&acc.latest_radio);
-        let (resolved, unorderable_conflicts) = resolve_cotemporal(acc.obs_by_ts);
-        let mut samples = Vec::new();
-        let mut missing_count = 0usize;
-        for (_, obs) in resolved {
-            match obs {
-                RetryObs::Sample(s) => samples.push(s),
-                RetryObs::Missing => missing_count += 1,
-            }
-        }
-        if samples.len() < MIN_SAMPLES {
-            let conflict_note = if unorderable_conflicts > 0 {
-                format!(
-                    "; {unorderable_conflicts} co-temporal timestamp(s) dropped as unorderable \
-                     due to conflicting values"
-                )
-            } else {
-                String::new()
-            };
+        if clocked_snap_count < MIN_SAMPLES {
             report.indeterminate.push(Indeterminate {
+                rule: RULE_RADIO_TX_RETRY_SUSTAINED,
+                subject: None,
+                reason: format!(
+                    "fewer than {MIN_SAMPLES} clocked stat/device snapshots ({} available) — \
+                     sustained per-radio TX retry requires at least {MIN_SAMPLES} clocked \
+                     observations; absent or insufficient history, not clean",
+                    clocked_snap_count
+                ),
+            });
+            return;
+        }
+
+        let by_radio = self.by_radio;
+        if by_radio.is_empty() {
+            report.indeterminate.push(Indeterminate {
+                rule: RULE_RADIO_TX_RETRY_SUSTAINED,
+                subject: None,
+                reason: format!(
+                    "clocked stat/device snapshots ({} available) carried no identifiable radio \
+                     entries — sustained per-radio TX retry unknowable",
+                    clocked_snap_count
+                ),
+            });
+            return;
+        }
+
+        let mut evaluated_any = false;
+        for acc in by_radio.into_values() {
+            let subject = radio_subject(&acc.latest_radio);
+            let (resolved, unorderable_conflicts) = resolve_cotemporal(acc.obs_by_ts);
+            let mut samples = Vec::new();
+            let mut missing_count = 0usize;
+            for (_, obs) in resolved {
+                match obs {
+                    RetryObs::Sample(s) => samples.push(s),
+                    RetryObs::Missing => missing_count += 1,
+                }
+            }
+            if samples.len() < MIN_SAMPLES {
+                let conflict_note = if unorderable_conflicts > 0 {
+                    format!(
+                        "; {unorderable_conflicts} co-temporal timestamp(s) dropped as unorderable \
+                     due to conflicting values"
+                    )
+                } else {
+                    String::new()
+                };
+                report.indeterminate.push(Indeterminate {
                 rule: RULE_RADIO_TX_RETRY_SUSTAINED,
                 subject: Some(subject),
                 reason: format!(
@@ -2149,86 +2072,86 @@ pub(super) fn rule_radio_tx_retry_sustained(
                      {} clocked stat/device snapshots ({missing_count} missing tx_retries_pct \
                      fields{conflict_note})",
                     samples.len(),
-                    clocked_snaps.len()
+                    clocked_snap_count
                 ),
             });
-            continue;
-        }
-        evaluated_any = true;
-
-        let vals: Vec<f64> = samples.iter().map(|s| s.pct).collect();
-        let med = exact_median(&vals);
-        if med < threshold {
-            if unorderable_conflicts > 0 {
-                report.indeterminate.push(Indeterminate {
-                    rule: RULE_RADIO_TX_RETRY_SUSTAINED,
-                    subject: Some(subject),
-                    reason: format!(
-                        "{unorderable_conflicts} co-temporal timestamp(s) had conflicting \
-                         tx_retries_pct observations and were dropped as unorderable"
-                    ),
-                });
+                continue;
             }
-            continue;
-        }
+            evaluated_any = true;
 
-        let min_v = vals.iter().copied().fold(f64::INFINITY, f64::min);
-        let max_v = vals.iter().copied().fold(f64::NEG_INFINITY, f64::max);
-        let first = samples.first().expect("samples >= MIN_SAMPLES");
-        let last = samples.last().expect("samples >= MIN_SAMPLES");
-        let window = acc
-            .latest_radio
-            .stats
-            .as_ref()
-            .map(|s| s.cu_window())
-            .unwrap_or(crate::types::Window::Unknown);
+            let vals: Vec<f64> = samples.iter().map(|s| s.pct).collect();
+            let med = exact_median(&vals);
+            if med < threshold {
+                if unorderable_conflicts > 0 {
+                    report.indeterminate.push(Indeterminate {
+                        rule: RULE_RADIO_TX_RETRY_SUSTAINED,
+                        subject: Some(subject),
+                        reason: format!(
+                            "{unorderable_conflicts} co-temporal timestamp(s) had conflicting \
+                         tx_retries_pct observations and were dropped as unorderable"
+                        ),
+                    });
+                }
+                continue;
+            }
 
-        let mut rest = vec![
-            Evidence::at(
-                "window span",
-                format!(
-                    "{} .. {} ({} usable samples; {} -> {})",
-                    crate::quiet::fmt_utc_ms_exact(first.ts_ms),
-                    crate::quiet::fmt_utc_ms_exact(last.ts_ms),
-                    samples.len(),
-                    first.stamp,
-                    last.stamp
+            let min_v = vals.iter().copied().fold(f64::INFINITY, f64::min);
+            let max_v = vals.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+            let first = samples.first().expect("samples >= MIN_SAMPLES");
+            let last = samples.last().expect("samples >= MIN_SAMPLES");
+            let window = acc
+                .latest_radio
+                .stats
+                .as_ref()
+                .map(|s| s.cu_window())
+                .unwrap_or(crate::types::Window::Unknown);
+
+            let mut rest = vec![
+                Evidence::at(
+                    "window span",
+                    format!(
+                        "{} .. {} ({} usable samples; {} -> {})",
+                        crate::quiet::fmt_utc_ms_exact(first.ts_ms),
+                        crate::quiet::fmt_utc_ms_exact(last.ts_ms),
+                        samples.len(),
+                        stamps[first.stamp_id as usize],
+                        stamps[last.stamp_id as usize]
+                    ),
+                    "stat_device",
                 ),
-                "stat_device",
-            ),
-            Evidence::at(
-                "threshold in force (thresholds.ap_retry_pct)",
-                format!("{threshold:.1}%"),
-                "config",
-            ),
-            Evidence::at(
-                "trailing-average window",
-                format!(
-                    "{window:?}: radio_table_stats.tx_retries_pct is an undocumented trailing \
+                Evidence::at(
+                    "threshold in force (thresholds.ap_retry_pct)",
+                    format!("{threshold:.1}%"),
+                    "config",
+                ),
+                Evidence::at(
+                    "trailing-average window",
+                    format!(
+                        "{window:?}: radio_table_stats.tx_retries_pct is an undocumented trailing \
                      average; capped at Info/Low corroboration and never a standalone Warn verdict"
+                    ),
+                    "stat_device",
                 ),
-                "stat_device",
-            ),
-            Evidence::at(
-                "UniFi 11.x resilience",
-                "derived per-radio from stat/device.radio_table_stats[].tx_retries_pct, so it \
+                Evidence::at(
+                    "UniFi 11.x resilience",
+                    "derived per-radio from stat/device.radio_table_stats[].tx_retries_pct, so it \
                  continues operating on UniFi 11.x even when stat/report/hourly.ap returns empty"
-                    .to_string(),
-                "stat_device",
-            ),
-        ];
-        if unorderable_conflicts > 0 {
-            rest.push(Evidence::at(
-                "co-temporal conflicts dropped",
-                format!(
-                    "{unorderable_conflicts} timestamp(s) had conflicting co-temporal \
-                     tx_retries_pct observations and were dropped as unorderable"
+                        .to_string(),
+                    "stat_device",
                 ),
-                "series",
-            ));
-        }
+            ];
+            if unorderable_conflicts > 0 {
+                rest.push(Evidence::at(
+                    "co-temporal conflicts dropped",
+                    format!(
+                        "{unorderable_conflicts} timestamp(s) had conflicting co-temporal \
+                     tx_retries_pct observations and were dropped as unorderable"
+                    ),
+                    "series",
+                ));
+            }
 
-        report.findings.push(Finding::new(
+            report.findings.push(Finding::new(
             RULE_RADIO_TX_RETRY_SUSTAINED,
             SleClass::Capacity,
             Severity::Info,
@@ -2261,199 +2184,239 @@ pub(super) fn rule_radio_tx_retry_sustained(
                  changing channel, this is not sustained radio-wide interference"
             ),
         ));
-    }
+        }
 
-    if evaluated_any {
-        report.rules_evaluated.insert(RULE_RADIO_TX_RETRY_SUSTAINED);
+        if evaluated_any {
+            report.rules_evaluated.insert(RULE_RADIO_TX_RETRY_SUSTAINED);
+        }
     }
 }
 
 pub(super) const RULE_CLIENT_TX_RETRY_SUSTAINED: &str = "throughput.client_tx_retry_sustained";
 
-/// Sustained per-client TX retry percentage and weak fixed-AP pin detection
-/// over clocked `stat_sta` snapshots.
-pub(super) fn rule_client_tx_retry_sustained(
-    responses: &Map<String, Value>,
-    ruleset: &crate::ruleset::Ruleset,
-    history: &[crate::series::SeriesInput],
-    report: &mut CheckReport,
-) {
-    const MIN_RETRY_SAMPLES: usize = 8;
-    const MIN_PIN_SIGNAL_SAMPLES: usize = 3;
+struct ClientTsSlot {
+    retry: Cotemporal<Option<f64>>,
+    signal: Cotemporal<Option<f64>>,
+    powersave: Cotemporal<Option<bool>>,
+    any_retry_some: bool,
+}
 
-    let retry_threshold = ruleset.thresholds.client_tx_retry_pct();
-    let signal_threshold = ruleset.thresholds.client_signal_dbm();
+#[derive(Default)]
+struct ClientRetryEntry {
+    obs_by_ts: BTreeMap<u64, ClientTsSlot>,
+    aps: BTreeSet<String>,
+}
 
-    let clocked_snaps: Vec<(u64, &crate::series::SeriesInput)> = history
-        .iter()
-        .filter_map(|h| h.collected_at_ms.map(|ts| (ts, h)))
-        .collect();
-    if clocked_snaps.is_empty() {
-        report.indeterminate.push(Indeterminate {
-            rule: RULE_CLIENT_TX_RETRY_SUSTAINED,
-            subject: None,
-            reason: "no snapshot in this log carries a collection clock, so per-client stat/sta \
-                     TX retry observations cannot be placed in time — absent, not quiet"
-                .to_string(),
-        });
-        return;
-    }
+/// Streaming accumulator for `throughput.client_tx_retry_sustained`.
+#[derive(Default)]
+pub(super) struct ClientTxRetryAcc {
+    clocked_snap_count: usize,
+    by_client: BTreeMap<String, ClientRetryEntry>,
+}
 
-    let wired_only = confirmed_wired_only_clients(history);
-
-    #[derive(Default)]
-    struct ClientAcc {
-        retry_by_ts: BTreeMap<u64, Vec<Option<f64>>>,
-        signal_by_ts: BTreeMap<u64, Vec<Option<f64>>>,
-        powersave_by_ts: BTreeMap<u64, Vec<Option<bool>>>,
-        aps: BTreeSet<String>,
-    }
-
-    let mut by_client: BTreeMap<String, ClientAcc> = BTreeMap::new();
-    let mut clocked_retry_snapshots: BTreeSet<u64> = BTreeSet::new();
-
-    for (ts_ms, input) in &clocked_snaps {
-        let Some(rows) = clients(input.responses) else {
-            continue;
+impl ClientTxRetryAcc {
+    pub(super) fn push(&mut self, ts_ms: u64, rows: Option<&[crate::fields::ClientRf]>) {
+        self.clocked_snap_count += 1;
+        let Some(rows) = rows else {
+            return;
         };
-        let mut snap_has_retry = false;
         for c in rows {
             let Some(raw_mac) = c.mac.as_deref().map(str::trim).filter(|s| !s.is_empty()) else {
                 continue;
             };
             let mac = normalize_mac_key(raw_mac);
-            if wired_only.contains(&mac) {
-                continue;
-            }
-            let acc = by_client.entry(mac).or_default();
+            let acc = self.by_client.entry(mac).or_default();
             let retry_pct = c.wifi_tx_retries_pct.map(|p| p.value());
-            if retry_pct.is_some() {
-                snap_has_retry = true;
+            let sig = c.signal.map(|s| s.value());
+            let ps = c.powersave_enabled;
+            match acc.obs_by_ts.entry(ts_ms) {
+                std::collections::btree_map::Entry::Vacant(v) => {
+                    v.insert(ClientTsSlot {
+                        retry: Cotemporal::One(retry_pct),
+                        signal: Cotemporal::One(sig),
+                        powersave: Cotemporal::One(ps),
+                        any_retry_some: retry_pct.is_some(),
+                    });
+                }
+                std::collections::btree_map::Entry::Occupied(mut o) => {
+                    let slot = o.get_mut();
+                    slot.retry.merge(retry_pct);
+                    slot.signal.merge(sig);
+                    slot.powersave.merge(ps);
+                    slot.any_retry_some |= retry_pct.is_some();
+                }
             }
-            acc.retry_by_ts.entry(*ts_ms).or_default().push(retry_pct);
-            acc.signal_by_ts
-                .entry(*ts_ms)
-                .or_default()
-                .push(c.signal.map(|s| s.value()));
-            acc.powersave_by_ts
-                .entry(*ts_ms)
-                .or_default()
-                .push(c.powersave_enabled);
             if let Some(ap) = c.ap_mac.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
                 acc.aps.insert(normalize_mac_key(ap));
             }
         }
-        if snap_has_retry {
-            clocked_retry_snapshots.insert(*ts_ms);
-        }
     }
 
-    let ap_names = device_display_names(responses);
-    let mut evaluated_any = false;
+    pub(super) fn finish(
+        self,
+        responses: &Map<String, Value>,
+        ruleset: &crate::ruleset::Ruleset,
+        wired_only: &BTreeSet<String>,
+        report: &mut CheckReport,
+    ) {
+        const MIN_RETRY_SAMPLES: usize = 8;
+        const MIN_PIN_SIGNAL_SAMPLES: usize = 3;
 
-    // 1. Sustained per-client TX retry percentage (>= 8 clocked observations).
-    if clocked_retry_snapshots.len() < MIN_RETRY_SAMPLES {
-        report.indeterminate.push(Indeterminate {
-            rule: RULE_CLIENT_TX_RETRY_SUSTAINED,
-            subject: None,
-            reason: format!(
-                "fewer than {MIN_RETRY_SAMPLES} distinct clocked snapshots carry stat/sta \
-                 wifi_tx_retries_percentage ({} found across {} clocked snapshots) — sustained \
-                 per-client TX retry unknowable (absent, not clean)",
-                clocked_retry_snapshots.len(),
-                clocked_snaps.len()
-            ),
-        });
-    } else {
-        let mut undersampled_clients: usize = 0;
-        let mut evaluated_retry_any = false;
+        let retry_threshold = ruleset.thresholds.client_tx_retry_pct();
+        let signal_threshold = ruleset.thresholds.client_signal_dbm();
+        let clocked_snap_count = self.clocked_snap_count;
 
-        for (mac, acc) in &by_client {
-            let (resolved_retry, retry_conflicts) = resolve_cotemporal(acc.retry_by_ts.clone());
-            let retry_vals: Vec<f64> = resolved_retry.into_iter().filter_map(|(_, v)| v).collect();
-            if retry_vals.len() < MIN_RETRY_SAMPLES {
-                undersampled_clients += 1;
-                continue;
+        if clocked_snap_count == 0 {
+            report.indeterminate.push(Indeterminate {
+                rule: RULE_CLIENT_TX_RETRY_SUSTAINED,
+                subject: None,
+                reason:
+                    "no snapshot in this log carries a collection clock, so per-client stat/sta \
+                         TX retry observations cannot be placed in time — absent, not quiet"
+                        .to_string(),
+            });
+            return;
+        }
+
+        let by_client: BTreeMap<String, ClientRetryEntry> = self
+            .by_client
+            .into_iter()
+            .filter(|(mac, _)| !wired_only.contains(mac))
+            .collect();
+        let mut clocked_retry_snapshots: BTreeSet<u64> = BTreeSet::new();
+        for acc in by_client.values() {
+            for (&ts_ms, slot) in &acc.obs_by_ts {
+                if slot.any_retry_some {
+                    clocked_retry_snapshots.insert(ts_ms);
+                }
             }
-            evaluated_retry_any = true;
-            evaluated_any = true;
+        }
 
-            let med_retry = exact_median(&retry_vals);
-            if med_retry < retry_threshold {
-                continue;
-            }
+        let ap_names = device_display_names(responses);
+        let mut evaluated_any = false;
 
-            let min_retry = retry_vals.iter().copied().fold(f64::INFINITY, f64::min);
-            let max_retry = retry_vals.iter().copied().fold(f64::NEG_INFINITY, f64::max);
-
-            let (resolved_sig, _) = resolve_cotemporal(acc.signal_by_ts.clone());
-            let sig_vals: Vec<f64> = resolved_sig.into_iter().filter_map(|(_, v)| v).collect();
-            let sig_str = if sig_vals.is_empty() {
-                "absent".to_string()
-            } else {
-                format!(
-                    "{:.1} dBm ({} samples)",
-                    exact_median(&sig_vals),
-                    sig_vals.len()
-                )
-            };
-
-            let (resolved_ps, _) = resolve_cotemporal(acc.powersave_by_ts.clone());
-            let ps_vals: Vec<bool> = resolved_ps.into_iter().filter_map(|(_, v)| v).collect();
-            let ps_str = if ps_vals.is_empty() {
-                "absent".to_string()
-            } else {
-                let ps_true = ps_vals.iter().filter(|&&b| b).count();
-                format!(
-                    "{ps_true}/{} ({:.0}%)",
-                    ps_vals.len(),
-                    (ps_true as f64 * 100.0) / ps_vals.len() as f64
-                )
-            };
-
-            let aps_str = if acc.aps.is_empty() {
-                "absent".to_string()
-            } else {
-                acc.aps
-                    .iter()
-                    .map(|ap| format_ap_label(ap, &ap_names))
-                    .collect::<Vec<_>>()
-                    .join(", ")
-            };
-
-            let mut rest = vec![
-                Evidence::at(
-                    "threshold in force (thresholds.client_tx_retry_pct)",
-                    format!("{retry_threshold:.1}%"),
-                    "config",
+        // 1. Sustained per-client TX retry percentage (>= 8 clocked observations).
+        if clocked_retry_snapshots.len() < MIN_RETRY_SAMPLES {
+            report.indeterminate.push(Indeterminate {
+                rule: RULE_CLIENT_TX_RETRY_SUSTAINED,
+                subject: None,
+                reason: format!(
+                    "fewer than {MIN_RETRY_SAMPLES} distinct clocked snapshots carry stat/sta \
+                     wifi_tx_retries_percentage ({} found across {} clocked snapshots) — sustained \
+                     per-client TX retry unknowable (absent, not clean)",
+                    clocked_retry_snapshots.len(),
+                    clocked_snap_count
                 ),
-                Evidence::at("associated_ap(s)", aps_str.clone(), "stat_sta"),
-                Evidence::at("median_signal (AP uplink)", sig_str.clone(), "stat_sta"),
-                Evidence::at("powersave_enabled_share", ps_str.clone(), "stat_sta"),
-                Evidence::at(
-                    "window of each reading",
+            });
+        } else {
+            let mut undersampled_clients: usize = 0;
+            let mut evaluated_retry_any = false;
+
+            for (mac, acc) in &by_client {
+                let mut retry_vals = Vec::new();
+                let mut retry_conflicts = 0usize;
+                for slot in acc.obs_by_ts.values() {
+                    match slot.retry {
+                        Cotemporal::One(Some(v)) => retry_vals.push(v),
+                        Cotemporal::One(None) => {}
+                        Cotemporal::Conflict => retry_conflicts += 1,
+                    }
+                }
+                if retry_vals.len() < MIN_RETRY_SAMPLES {
+                    undersampled_clients += 1;
+                    continue;
+                }
+                evaluated_retry_any = true;
+                evaluated_any = true;
+
+                let med_retry = exact_median(&retry_vals);
+                if med_retry < retry_threshold {
+                    continue;
+                }
+
+                let min_retry = retry_vals.iter().copied().fold(f64::INFINITY, f64::min);
+                let max_retry = retry_vals.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+
+                let sig_vals: Vec<f64> = acc
+                    .obs_by_ts
+                    .values()
+                    .filter_map(|slot| match slot.signal {
+                        Cotemporal::One(Some(v)) => Some(v),
+                        _ => None,
+                    })
+                    .collect();
+                let sig_str = if sig_vals.is_empty() {
+                    "absent".to_string()
+                } else {
                     format!(
-                        "{:?}: wifi_tx_retries_percentage is the controller's trailing \
+                        "{:.1} dBm ({} samples)",
+                        exact_median(&sig_vals),
+                        sig_vals.len()
+                    )
+                };
+
+                let ps_vals: Vec<bool> = acc
+                    .obs_by_ts
+                    .values()
+                    .filter_map(|slot| match slot.powersave {
+                        Cotemporal::One(Some(v)) => Some(v),
+                        _ => None,
+                    })
+                    .collect();
+                let ps_str = if ps_vals.is_empty() {
+                    "absent".to_string()
+                } else {
+                    let ps_true = ps_vals.iter().filter(|&&b| b).count();
+                    format!(
+                        "{ps_true}/{} ({:.0}%)",
+                        ps_vals.len(),
+                        (ps_true as f64 * 100.0) / ps_vals.len() as f64
+                    )
+                };
+
+                let aps_str = if acc.aps.is_empty() {
+                    "absent".to_string()
+                } else {
+                    acc.aps
+                        .iter()
+                        .map(|ap| format_ap_label(ap, &ap_names))
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                };
+
+                let mut rest = vec![
+                    Evidence::at(
+                        "threshold in force (thresholds.client_tx_retry_pct)",
+                        format!("{retry_threshold:.1}%"),
+                        "config",
+                    ),
+                    Evidence::at("associated_ap(s)", aps_str.clone(), "stat_sta"),
+                    Evidence::at("median_signal (AP uplink)", sig_str.clone(), "stat_sta"),
+                    Evidence::at("powersave_enabled_share", ps_str.clone(), "stat_sta"),
+                    Evidence::at(
+                        "window of each reading",
+                        format!(
+                            "{:?}: wifi_tx_retries_percentage is the controller's trailing \
                          percentage over an interval it does not document. The median is over \
                          snapshot instants, so it says how often the reading was high, not \
                          how long",
-                        crate::types::Window::Unknown
+                            crate::types::Window::Unknown
+                        ),
+                        "stat_sta",
                     ),
-                    "stat_sta",
-                ),
-            ];
-            if retry_conflicts > 0 {
-                rest.push(Evidence::at(
-                    "co-temporal conflicts dropped",
-                    format!(
-                        "{retry_conflicts} timestamp(s) had conflicting co-temporal \
+                ];
+                if retry_conflicts > 0 {
+                    rest.push(Evidence::at(
+                        "co-temporal conflicts dropped",
+                        format!(
+                            "{retry_conflicts} timestamp(s) had conflicting co-temporal \
                          wifi_tx_retries_percentage values and were dropped"
-                    ),
-                    "series",
-                ));
-            }
+                        ),
+                        "series",
+                    ));
+                }
 
-            report.findings.push(Finding::new(
+                report.findings.push(Finding::new(
                 RULE_CLIENT_TX_RETRY_SUSTAINED,
                 SleClass::Throughput,
                 Severity::Warn,
@@ -2485,74 +2448,81 @@ pub(super) fn rule_client_tx_retry_sustained(
                      than an RF link fault"
                 ),
             ));
-        }
+            }
 
-        if evaluated_retry_any {
-            if undersampled_clients > 0 {
-                report.indeterminate.push(Indeterminate {
-                    rule: RULE_CLIENT_TX_RETRY_SUSTAINED,
-                    subject: Some(Subject::Site {
-                        scope: "clients".to_string(),
-                    }),
-                    reason: format!(
-                        "{undersampled_clients} wireless client(s) had fewer than \
+            if evaluated_retry_any {
+                if undersampled_clients > 0 {
+                    report.indeterminate.push(Indeterminate {
+                        rule: RULE_CLIENT_TX_RETRY_SUSTAINED,
+                        subject: Some(Subject::Site {
+                            scope: "clients".to_string(),
+                        }),
+                        reason: format!(
+                            "{undersampled_clients} wireless client(s) had fewer than \
                          {MIN_RETRY_SAMPLES} usable wifi_tx_retries_percentage observations and \
                          were not evaluated for sustained TX retries"
+                        ),
+                    });
+                }
+            } else {
+                report.indeterminate.push(Indeterminate {
+                    rule: RULE_CLIENT_TX_RETRY_SUSTAINED,
+                    subject: None,
+                    reason: format!(
+                        "no wireless client reached {MIN_RETRY_SAMPLES} usable co-temporally \
+                     resolved wifi_tx_retries_percentage observations — sustained per-client TX \
+                     retry unknowable"
                     ),
                 });
             }
-        } else {
-            report.indeterminate.push(Indeterminate {
-                rule: RULE_CLIENT_TX_RETRY_SUSTAINED,
-                subject: None,
-                reason: format!(
-                    "no wireless client reached {MIN_RETRY_SAMPLES} usable co-temporally \
-                     resolved wifi_tx_retries_percentage observations — sustained per-client TX \
-                     retry unknowable"
-                ),
-            });
         }
-    }
 
-    // 2. Weak fixed-AP pin check: newest snapshot `fixed_ap_enabled == true`
-    //    paired with median signal <= `thresholds.client_signal_dbm` across
-    //    >= 3 clocked observations.
-    if let Some(newest_clients) = clients(responses) {
-        for c in newest_clients {
-            if c.fixed_ap_enabled != Some(true) {
-                continue;
-            }
-            let Some(raw_mac) = c.mac.as_deref().map(str::trim).filter(|s| !s.is_empty()) else {
-                continue;
-            };
-            let mac = normalize_mac_key(raw_mac);
-            if wired_only.contains(&mac) {
-                continue;
-            }
-            let Some(acc) = by_client.get(&mac) else {
-                continue;
-            };
-            let (resolved_sig, _) = resolve_cotemporal(acc.signal_by_ts.clone());
-            let sig_vals: Vec<f64> = resolved_sig.into_iter().filter_map(|(_, v)| v).collect();
-            if sig_vals.len() < MIN_PIN_SIGNAL_SAMPLES {
-                continue;
-            }
-            evaluated_any = true;
+        // 2. Weak fixed-AP pin check: newest snapshot `fixed_ap_enabled == true`
+        //    paired with median signal <= `thresholds.client_signal_dbm` across
+        //    >= 3 clocked observations.
+        if let Some(newest_clients) = clients(responses) {
+            for c in newest_clients {
+                if c.fixed_ap_enabled != Some(true) {
+                    continue;
+                }
+                let Some(raw_mac) = c.mac.as_deref().map(str::trim).filter(|s| !s.is_empty())
+                else {
+                    continue;
+                };
+                let mac = normalize_mac_key(raw_mac);
+                if wired_only.contains(&mac) {
+                    continue;
+                }
+                let Some(acc) = by_client.get(&mac) else {
+                    continue;
+                };
+                let sig_vals: Vec<f64> = acc
+                    .obs_by_ts
+                    .values()
+                    .filter_map(|slot| match slot.signal {
+                        Cotemporal::One(Some(v)) => Some(v),
+                        _ => None,
+                    })
+                    .collect();
+                if sig_vals.len() < MIN_PIN_SIGNAL_SAMPLES {
+                    continue;
+                }
+                evaluated_any = true;
 
-            let med_sig = exact_median(&sig_vals);
-            if med_sig > signal_threshold {
-                continue;
-            }
+                let med_sig = exact_median(&sig_vals);
+                if med_sig > signal_threshold {
+                    continue;
+                }
 
-            let pinned_ap = c
-                .fixed_ap_mac
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(|m| format_ap_label(&normalize_mac_key(m), &ap_names))
-                .unwrap_or_else(|| "unspecified".to_string());
+                let pinned_ap = c
+                    .fixed_ap_mac
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(|m| format_ap_label(&normalize_mac_key(m), &ap_names))
+                    .unwrap_or_else(|| "unspecified".to_string());
 
-            report.findings.push(Finding::new(
+                report.findings.push(Finding::new(
                 RULE_CLIENT_TX_RETRY_SUSTAINED,
                 SleClass::Throughput,
                 Severity::Info,
@@ -2587,12 +2557,13 @@ pub(super) fn rule_client_tx_retry_sustained(
                      weak link"
                 ),
             ));
+            }
         }
-    }
 
-    if evaluated_any {
-        report
-            .rules_evaluated
-            .insert(RULE_CLIENT_TX_RETRY_SUSTAINED);
+        if evaluated_any {
+            report
+                .rules_evaluated
+                .insert(RULE_CLIENT_TX_RETRY_SUSTAINED);
+        }
     }
 }

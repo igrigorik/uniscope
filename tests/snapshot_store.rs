@@ -1092,3 +1092,90 @@ fn list_meta_parallel_fallback_preserves_order_and_append_backfills_missing_inde
 
     fs::remove_dir_all(&dir).ok();
 }
+
+#[test]
+fn load_filtered_keeps_selected_surfaces_and_preserves_integrity_and_schema_gates() {
+    let dir = scratch("load-filtered");
+    let rs = rules();
+    let store = SnapshotStore::open(&dir, "s").unwrap();
+
+    let mut responses = Map::new();
+    responses.insert(
+        "stat_device".into(),
+        json!({"data": [{"mac": "02:00:00:00:00:01"}]}),
+    );
+    responses.insert(
+        "stat_rogueap".into(),
+        json!({"data": [{"ap_mac": "02:00:00:00:00:01"}]}),
+    );
+    responses.insert(
+        "rest_wlanconf".into(),
+        json!({"data": [{"_id": "w1", "name": "Home"}]}),
+    );
+    let full_snap = snapshot_with(responses);
+    let snap_ref = store.append(&full_snap, &rs).unwrap();
+
+    // Filtered load retains only the kept surface while preserving header fields.
+    let kept = store
+        .load_filtered(&snap_ref, |name| name == "stat_device")
+        .unwrap();
+    assert_eq!(kept.schema, full_snap.schema);
+    assert_eq!(kept.collected_at_ms, full_snap.collected_at_ms);
+    assert_eq!(kept.drift_hash, full_snap.drift_hash);
+    assert_eq!(
+        kept.responses.keys().collect::<Vec<_>>(),
+        vec!["stat_device"]
+    );
+    assert_eq!(
+        kept.responses["stat_device"],
+        full_snap.responses["stat_device"]
+    );
+
+    // Negative control: keeping everything matches full load identically.
+    let all = store.load_filtered(&snap_ref, |_| true).unwrap();
+    assert_eq!(all.responses, full_snap.responses);
+
+    // Integrity mismatch on disk still fails even when every response is skipped.
+    let saved = fs::read(&snap_ref.path).unwrap();
+    let mut tampered = full_snap;
+    tampered.collector = "tampered".to_string();
+    let tampered_zst =
+        zstd::encode_all(serde_json::to_vec(&tampered).unwrap().as_slice(), 0).unwrap();
+    fs::write(&snap_ref.path, tampered_zst).unwrap();
+    assert!(matches!(
+        store.load_filtered(&snap_ref, |_| false),
+        Err(uniscope::log::StoreError::IntegrityMismatch { .. })
+    ));
+
+    // Future schema still reports SchemaFromTheFuture (I8).
+    let future_bytes = serde_json::to_vec(&json!({
+        "schema": SCHEMA + 1,
+        "unknown_future_shape": true
+    }))
+    .unwrap();
+    let future_hash = format!(
+        "{:x}",
+        <sha2::Sha256 as sha2::Digest>::digest(&future_bytes)
+    )[..12]
+        .to_string();
+    let future_path = dir
+        .join("sites/s/snapshots")
+        .join(format!("2026-08-29T03-00-12Z-{future_hash}.json.zst"));
+    fs::write(
+        &future_path,
+        zstd::encode_all(future_bytes.as_slice(), 0).unwrap(),
+    )
+    .unwrap();
+    let future_ref = uniscope::log::SnapshotRef {
+        path: future_path,
+        stamp: "2026-08-29T03-00-12Z".to_string(),
+        integrity_hash: future_hash,
+    };
+    assert!(matches!(
+        store.load_filtered(&future_ref, |_| false),
+        Err(uniscope::log::StoreError::SchemaFromTheFuture { .. })
+    ));
+
+    fs::write(&snap_ref.path, saved).unwrap();
+    fs::remove_dir_all(&dir).ok();
+}

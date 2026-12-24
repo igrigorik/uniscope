@@ -8,8 +8,8 @@ use serde_json::{Map, Value};
 
 use super::{
     CheckReport, Confidence, Evidence, Finding, Indeterminate, RULE_ROAMING_ALTERNATE_AP, Severity,
-    SleClass, Subject, TimestampTies, client_subject, confirmed_wired_only_clients, exact_median,
-    format_ap_label, non_blank_subjects, normalize_mac_key,
+    SleClass, Subject, TimestampTies, client_subject, exact_median, format_ap_label,
+    non_blank_subjects, normalize_mac_key,
 };
 
 pub const RULE_ROAMING_CLIENT_PING_PONG: &str = "roaming.client_ping_pong";
@@ -22,53 +22,45 @@ pub const RULE_ROAMING_CLIENT_STICKY_OR_DEGRADED: &str = "roaming.client_roam_st
 /// different positions, and the client's own downlink view is absent. The rule
 /// can narrow a review list; it cannot choose an AP or claim the client should
 /// have roamed (I30).
-pub(super) fn rule_roaming_alternate_ap(
+#[derive(Clone, Copy, Default)]
+pub(super) struct RoamingStaSurfaceCounts {
+    pub(super) clocked: usize,
+    pub(super) clockless: usize,
+    pub(super) failed: usize,
+    pub(super) absent: usize,
+    pub(super) empty: usize,
+    pub(super) malformed: usize,
+    pub(super) unidentified: usize,
+}
+
+pub(super) fn rule_roaming_alternate_ap_from_acc(
     responses: &Map<String, Value>,
     ruleset: &crate::ruleset::Ruleset,
-    history: &[crate::series::SeriesInput],
+    index: &crate::series::SeriesAccumulator<'_>,
+    wired_only: &std::collections::BTreeSet<String>,
+    counts: RoamingStaSurfaceCounts,
     report: &mut CheckReport,
 ) {
     let weak_gate = ruleset.thresholds.roaming_weak_signal_dbm();
     let delta_gate = ruleset.thresholds.roaming_signal_delta_db();
-    let spec = &crate::series::AP_SIGNAL_SPEC;
-    let clockless = history
-        .iter()
-        .filter(|input| input.collected_at_ms.is_none())
-        .count();
-    let clocked_history: Vec<_> = history
-        .iter()
-        .copied()
-        .filter(|input| input.collected_at_ms.is_some())
-        .collect();
-    let index = crate::series::SeriesIndex::new(&clocked_history, spec);
     let all_subjects = non_blank_subjects(index.subjects());
     if all_subjects.is_empty() {
-        let (mut failed, mut absent, mut empty, mut malformed, mut unidentified) = (0, 0, 0, 0, 0);
-        for input in &clocked_history {
-            match input.responses.get(spec.surface) {
-                None if input.fetches.iter().any(|fetch| {
-                    fetch.endpoint == spec.surface
-                        && matches!(fetch.outcome, crate::log::FetchOutcome::Failed { .. })
-                }) =>
-                {
-                    failed += 1;
-                }
-                None => absent += 1,
-                Some(body) => match body.get("data").and_then(Value::as_array) {
-                    None => malformed += 1,
-                    Some(rows) if rows.is_empty() => empty += 1,
-                    Some(_) => unidentified += 1,
-                },
-            }
-        }
+        let RoamingStaSurfaceCounts {
+            clocked,
+            clockless,
+            failed,
+            absent,
+            empty,
+            malformed,
+            unidentified,
+        } = counts;
         let reason = format!(
-            "no usable client MAC was observed across {} readable clocked snapshot(s): {failed} \
+            "no usable client MAC was observed across {clocked} readable clocked snapshot(s): {failed} \
              had a failed stat/sta fetch; {absent} had no stat/sta surface or failure record; \
              {empty} returned an observed empty row set; {malformed} carried a malformed stat/sta \
              body; {unidentified} carried non-empty rows without a non-blank client identity. \
              Each category is unassessable, not quiet. {clockless} additional readable snapshot(s) \
-             had no body clock and stayed outside this rule's time axis",
-            clocked_history.len()
+             had no body clock and stayed outside this rule's time axis"
         );
         report.indeterminate.push(Indeterminate {
             rule: RULE_ROAMING_ALTERNATE_AP,
@@ -80,7 +72,6 @@ pub(super) fn rule_roaming_alternate_ap(
         return;
     }
 
-    let wired_only = confirmed_wired_only_clients(history);
     let subjects: Vec<&str> = all_subjects
         .into_iter()
         .filter(|mac| !wired_only.contains(&normalize_mac_key(mac)))

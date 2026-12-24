@@ -263,3 +263,48 @@ fn endpoint_names_are_unique_and_stable() {
         "duplicate endpoint names: {expected:?}"
     );
 }
+
+#[test]
+fn check_history_surface_predicate_matches_endpoint_declaration() {
+    for ep in [
+        Endpoint::StatDevice,
+        Endpoint::StatSta,
+        Endpoint::StatHealth,
+        Endpoint::ReportHourlyAp,
+        Endpoint::ReportHourlyUser,
+    ] {
+        assert_eq!(Endpoint::from_snapshot_surface(ep.name()), Some(ep.clone()));
+        assert!(
+            ep.in_check_history(),
+            "{} must be in check history",
+            ep.name()
+        );
+        assert!(Endpoint::is_check_history_surface(ep.name()));
+    }
+    // Negative controls (Rule 2a): predicate-only & event endpoints stay out.
+    for ep in [
+        Endpoint::SelfSites,
+        Endpoint::StatRogueAp,
+        Endpoint::RestWlanConf,
+        Endpoint::RestNetworkConf,
+        Endpoint::GetSetting,
+        Endpoint::StatSysinfo,
+        Endpoint::SystemLogAll,
+        Endpoint::SystemLogAdminActivity,
+        Endpoint::SystemLogDeviceAlert,
+    ] {
+        assert_eq!(
+            Endpoint::from_snapshot_surface(ep.name()).is_some(),
+            ep.in_snapshot_plan(),
+            "from_snapshot_surface must match in_snapshot_plan for {}",
+            ep.name()
+        );
+        assert!(
+            !ep.in_check_history(),
+            "{} must NOT be in check history",
+            ep.name()
+        );
+        assert!(!Endpoint::is_check_history_surface(ep.name()));
+    }
+    assert!(!Endpoint::is_check_history_surface("invented_surface"));
+}
