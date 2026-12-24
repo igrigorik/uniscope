@@ -945,7 +945,9 @@ fn month_start_ms_round_trips_civil_dates_across_leap_and_century_years() {
     );
     for bad in [
         "1969-12.jsonl.zst",
+        "+999-01.jsonl.zst",
         "2026-00.jsonl.zst",
+        "2026-+1.jsonl.zst",
         "2026-13.jsonl.zst",
         "2026-1.jsonl.zst",
         "2026-10.jsonl",

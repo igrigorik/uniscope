@@ -109,9 +109,13 @@ pub fn next_month(year: u32, month: u8) -> (u32, u8) {
 /// Parse an archive filename `YYYY-MM.jsonl.zst` (`1970..=9999`, `01..=12`).
 pub fn parse_archive_filename(name: &str) -> Option<(u32, u8)> {
     let (year, month) = name.strip_suffix(".jsonl.zst")?.split_once('-')?;
-    // Integer parsing accepts a leading '+'. Only the writer's two-digit
-    // month is eligible for archive retention and pruning (I31).
-    if year.len() != 4 || month.len() != 2 || !month.bytes().all(|b| b.is_ascii_digit()) {
+    // Integer parsing accepts a leading '+'. Require the writer's exact
+    // ASCII-digit YYYY-MM spelling for archive retention and pruning (I31).
+    if year.len() != 4
+        || month.len() != 2
+        || !year.bytes().all(|b| b.is_ascii_digit())
+        || !month.bytes().all(|b| b.is_ascii_digit())
+    {
         return None;
     }
     let year: u32 = year.parse().ok()?;
