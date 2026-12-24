@@ -21,6 +21,7 @@ pub mod frame;
 pub mod grade;
 pub mod history;
 pub mod log;
+pub mod otel;
 pub mod quiet;
 pub mod registry;
 pub mod ruleset;

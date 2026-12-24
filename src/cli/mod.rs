@@ -9,6 +9,7 @@ mod doctor;
 mod grade;
 mod history;
 mod inspect;
+mod otel;
 mod predict;
 mod progress;
 mod prune;
@@ -114,6 +115,9 @@ Diagnose:
 Experiment:
   uniscope predict [flags]                   Record a falsifiable expectation before making a change
   uniscope grade [flags]                     Score recorded predictions against the log
+
+Export:
+  uniscope otel push [flags]                 Send metrics and events from the log to an OTLP collector
 
 Setup:
   uniscope config <init|path|defaults>       Create starter config, show its path, or print defaults
@@ -411,6 +415,91 @@ enum Command {
     Doctor(DoctorArgs),
     /// Preview or delete local log artifacts older than `[retention]` or `--older-than`.
     Prune(PruneArgs),
+    /// Export metrics and events from the log to an OpenTelemetry (OTLP/HTTP) collector.
+    Otel(OtelArgs),
+}
+
+#[derive(Args)]
+#[command(after_help = cli_footer!(
+    notes: "  Reads the log only; never contacts the controller.",
+    examples: [
+        "uniscope otel push --endpoint http://collector:4318",
+    ],
+    exit_0: "see `uniscope otel push --help`",
+    exit_1: "see `uniscope otel push --help`",
+    exit_2: "see `uniscope otel push --help`"
+))]
+pub(crate) struct OtelArgs {
+    #[command(subcommand)]
+    pub(crate) what: OtelWhat,
+}
+
+#[derive(Subcommand)]
+pub(crate) enum OtelWhat {
+    /// Push metrics and/or events to the collector.
+    Push(OtelPushArgs),
+}
+
+#[derive(Args)]
+#[command(after_help = cli_footer!(
+    notes: "  Reads the log only; never contacts the controller. Run it as its own step after `collect`.\n  State (last snapshot, last event) is kept in the site directory, so reruns are idempotent.",
+    examples: [
+        "uniscope otel push --endpoint http://collector:4318 --site-label home",
+        "uniscope otel push --metrics --dry-run",
+        "uniscope otel push --logs --log-stream unifi_events",
+    ],
+    exit_0: "pushed (or nothing new)",
+    exit_1: "a push failed; state is unchanged, the next run retries",
+    exit_2: "bad arguments or no endpoint"
+))]
+pub(crate) struct OtelPushArgs {
+    #[command(flatten)]
+    pub(crate) cfg: RulesetConfigArg,
+
+    /// OTLP/HTTP base URL (default: $OTEL_EXPORTER_OTLP_ENDPOINT).
+    #[arg(long, value_name = "URL")]
+    pub(crate) endpoint: Option<String>,
+
+    /// Value of the `site` resource attribute (default: the site name).
+    #[arg(long, value_name = "NAME")]
+    pub(crate) site_label: Option<String>,
+
+    /// Value of the `unifi.controller` resource attribute.
+    #[arg(long, value_name = "NAME")]
+    pub(crate) controller_name: Option<String>,
+
+    /// Push only metrics.
+    #[arg(long)]
+    pub(crate) metrics: bool,
+
+    /// Push only events.
+    #[arg(long)]
+    pub(crate) logs: bool,
+
+    /// `stream-name` header for logs.
+    #[arg(long, value_name = "NAME", default_value = "unifi_events")]
+    pub(crate) log_stream: String,
+
+    /// Window the findings are evaluated over (as `check --since`).
+    #[arg(long, value_name = "DURATION", default_value = "24h")]
+    pub(crate) check_window: String,
+
+    /// Build payloads and report what would be sent; send nothing, write no state.
+    #[arg(long)]
+    pub(crate) dry_run: bool,
+
+    /// Push even if this snapshot / these events were already pushed.
+    #[arg(long)]
+    pub(crate) force: bool,
+}
+
+impl OtelPushArgs {
+    pub(crate) fn wants_metrics(&self) -> bool {
+        self.metrics || !self.logs
+    }
+    pub(crate) fn wants_logs(&self) -> bool {
+        self.logs || !self.metrics
+    }
 }
 
 #[derive(Args)]
@@ -1076,6 +1165,7 @@ pub(crate) fn run() -> ExitCode {
         Command::Config(args) => config::run(args, global),
         Command::Doctor(args) => doctor::run(args, global),
         Command::Prune(args) => prune::run(args, global),
+        Command::Otel(args) => otel::run(args, global),
     }
 }
 

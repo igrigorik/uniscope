@@ -682,6 +682,29 @@ fn classify_ureq_error(err: ureq::Error) -> ExchangeError {
     }
 }
 
+/// POST an OTLP/JSON payload to a telemetry collector (`uniscope otel push`).
+///
+/// This is NOT a controller path: it carries no API key, shares nothing with
+/// [`ControllerAccess`], and the destination is the exporter endpoint the
+/// operator named, never a URL from the controller or the log. The registry's
+/// closed set of controller reads is unchanged.
+pub fn post_otlp_json(url: &str, body: &[u8], headers: &[(&str, &str)]) -> Result<(), String> {
+    let agent: ureq::Agent = ureq::Agent::config_builder()
+        .timeout_global(Some(std::time::Duration::from_secs(30)))
+        .build()
+        .into();
+    let mut req = agent.post(url).header("content-type", "application/json");
+    for (k, v) in headers {
+        req = req.header(*k, *v);
+    }
+    req.send(body).map(|_| ()).map_err(|e| {
+        format!(
+            "POST to the collector failed: {}",
+            classify_ureq_error(e).message
+        )
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
