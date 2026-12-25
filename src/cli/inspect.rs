@@ -836,7 +836,11 @@ fn render_neighbors(
                     "signal_dbm": r.bss.signal.map(|v| v.value()),
                     "noise_dbm": r.bss.noise.map(|v| v.value()),
                     "snr_db": r.bss.snr.map(|v| v.value()),
-                    "age_secs": r.bss.age_secs,
+                    "last_seen_secs": r.bss.last_seen_secs,
+                    "seen_ago_secs": uniscope::fields::neighbor_seen_ago_secs(
+                        r.bss.last_seen_secs,
+                        snapshot.collected_at_ms,
+                    ),
                     "is_unifi": r.bss.is_unifi,
                     "overlaps_ap_radio": r.overlaps_ap_radio,
                 })

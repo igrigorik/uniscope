@@ -397,8 +397,40 @@ pub struct NeighborBss {
     pub noise: Option<Dbm>,
     /// `rssi`: SNR in dB (positive), NOT dBm (I3).
     pub snr: Option<Db>,
-    pub age_secs: Option<u64>,
+    /// Controller epoch seconds when this neighboring BSS was last heard
+    /// (`stat/rogueap.last_seen`, I11).
+    ///
+    /// Vendor `age` is deliberately NOT decoded as elapsed sighting age:
+    /// Measured on both the committed fixture corpus (294/294 rows) and live
+    /// UniFi Network 11.1.61 (2,139 rows), `age` stays frozen in `0..=29` s
+    /// (age at `report_time`, inside the AP's ~30 s scan-inform cycle) while
+    /// `last_seen` ages up to 24 hours, and is omitted altogether on older
+    /// rows (~45% of live rows, all >= 44 min old).
+    pub last_seen_secs: Option<u64>,
     pub is_unifi: Option<bool>,
+}
+
+/// Elapsed seconds since a `stat/rogueap` neighbor sighting was last heard,
+/// measured from `last_seen_secs` (controller epoch seconds) against the
+/// snapshot's `collected_at_ms` (collector epoch milliseconds).
+///
+/// Clock-domain honesty (I6a / I11 / Rule 3): returns `None` when either clock
+/// is absent, when `last_seen_secs * 1000` overflows, or when `last_seen` leads
+/// `collected_at_ms` by more than [`crate::attribute::CLOCK_SKEW_TOLERANCE_MS`]
+/// (5 s) — never clamping a behind-clock collector to `0 s`.
+pub fn neighbor_seen_ago_secs(
+    last_seen_secs: Option<u64>,
+    collected_at_ms: Option<u64>,
+) -> Option<u64> {
+    let last_seen_ms = last_seen_secs?.checked_mul(1_000)?;
+    let collected_ms = collected_at_ms?;
+    if last_seen_ms <= collected_ms {
+        Some((collected_ms - last_seen_ms) / 1_000)
+    } else if last_seen_ms - collected_ms <= crate::attribute::CLOCK_SKEW_TOLERANCE_MS {
+        Some(0)
+    } else {
+        None
+    }
 }
 
 /// Secret-free projection of one `rest/wlanconf` SSID configuration.
@@ -838,7 +870,7 @@ pub fn neighbors(responses: &Map<String, Value>) -> Option<Vec<NeighborBss>> {
             signal: f64_field(row, "signal").map(Dbm::new),
             noise: f64_field(row, "noise").map(Dbm::new),
             snr: f64_field(row, "rssi").map(Db::new),
-            age_secs: u64_field(row, "age"),
+            last_seen_secs: u64_field(row, "last_seen"),
             is_unifi: bool_field(row, "is_unifi"),
         });
     }

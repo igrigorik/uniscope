@@ -2265,7 +2265,8 @@ fn check_rule_filter_enforces_typos_isolates_rules_and_uses_newest_fast_path() {
         "stat_rogueap".to_string(),
         json!({"data": [{
             "ap_mac": "02:00:00:00:f5:01", "bssid": "aa:11:22:33:44:55", "essid": "Neighbor5G",
-            "radio": "na", "channel": 36, "bw": 80, "signal": -62, "age": 30
+            "radio": "na", "channel": 36, "bw": 80, "signal": -62, "age": 30,
+            "last_seen": now_ms / 1000 - 30
         }]}),
     );
     let rs = Ruleset::embedded().unwrap();

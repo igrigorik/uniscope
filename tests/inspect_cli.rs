@@ -129,6 +129,20 @@ fn all_six_views_render_in_human_and_json_modes() {
             "neighbors must sort by strongest signal descending: {signals:?}"
         );
     }
+    for row in rows {
+        assert!(
+            row.get("age_secs").is_none(),
+            "inspect neighbors JSON must not publish frozen vendor age as age_secs: {row}"
+        );
+        assert!(
+            row["last_seen_secs"].is_u64(),
+            "missing last_seen_secs: {row}"
+        );
+        assert!(
+            row.get("seen_ago_secs").is_some(),
+            "missing seen_ago_secs slot: {row}"
+        );
+    }
 
     let (code, stdout, stderr) = run_inspect(&dir, &["neighbors", "--limit", "3"]);
     assert_eq!(code, Some(0), "{stderr}");
