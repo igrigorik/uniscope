@@ -6289,16 +6289,19 @@ fn neighbor_cci_strong_vantage_corroboration_stale_and_empty_indeterminate() {
             }
         ]}),
     );
+    let now_s = NOW / 1_000;
     uncorr.insert(
         "stat_rogueap".to_string(),
         json!({"data": [
             {
                 "ap_mac": ap1, "bssid": "aa:11:22:33:44:55", "essid": "Neighbor5G",
-                "radio": "na", "channel": 40, "bw": 40, "signal": -65, "age": 30
+                "radio": "na", "channel": 40, "bw": 40, "signal": -65,
+                "age": 30, "last_seen": now_s - 30
             },
             {
                 "ap_mac": ap2, "bssid": "aa:11:22:33:44:66", "essid": "StaleNeighbor",
-                "radio": "na", "channel": 149, "bw": 40, "signal": -60, "age": 600
+                "radio": "na", "channel": 149, "bw": 40, "signal": -60,
+                "age": 12, "last_seen": now_s - 600
             }
         ]}),
     );
@@ -6369,7 +6372,7 @@ fn neighbor_cci_strong_vantage_corroboration_stale_and_empty_indeterminate() {
         json!({"data": [
             {
                 "ap_mac": ap1, "bssid": "aa:11:22:33:44:77", "essid": "NoWidth",
-                "radio": "na", "channel": 36, "signal": -60, "age": 10
+                "radio": "na", "channel": 36, "signal": -60, "last_seen": now_s - 10
             },
             {
                 "ap_mac": ap1, "bssid": "aa:11:22:33:44:88", "essid": "NoAge",
@@ -6450,8 +6453,8 @@ fn neighbor_cci_strong_vantage_corroboration_stale_and_empty_indeterminate() {
     mesh_cci.insert(
         "stat_rogueap".to_string(),
         json!({"data": [
-            {"ap_mac": ap1, "bssid": "02:00:00:00:ee:01", "essid": "nb-5g", "radio": "na", "channel": 36, "bw": 40, "signal": -65, "age": 10},
-            {"ap_mac": ap1, "bssid": "02:00:00:00:ee:02", "essid": "nb-2g", "radio": "ng", "channel": 6, "bw": 20, "signal": -60, "age": 10}
+            {"ap_mac": ap1, "bssid": "02:00:00:00:ee:01", "essid": "nb-5g", "radio": "na", "channel": 36, "bw": 40, "signal": -65, "last_seen": now_s - 10},
+            {"ap_mac": ap1, "bssid": "02:00:00:00:ee:02", "essid": "nb-2g", "radio": "ng", "channel": 6, "bw": 20, "signal": -60, "last_seen": now_s - 10}
         ]}),
     );
     let r_mesh_cci = run_rules(&mesh_cci, &rs, Some(NOW));
@@ -6517,9 +6520,9 @@ fn neighbor_cci_strong_vantage_corroboration_stale_and_empty_indeterminate() {
     ambig_cci.insert(
         "stat_rogueap".to_string(),
         json!({"data": [
-            {"ap_mac": ap1, "bssid": "02:00:00:00:ee:03", "essid": "nb-2g5", "radio": "ng", "channel": 5, "bw": 20, "signal": -60, "age": 10},
-            {"ap_mac": ap1, "bssid": "02:00:00:00:ee:04", "essid": "nb-6e5", "radio": "6e", "channel": 5, "bw": 80, "signal": -60, "age": 10},
-            {"ap_mac": ap2, "bssid": "02:00:00:00:ee:05", "essid": "nb-2g5b", "radio": "ng", "channel": 5, "bw": 20, "signal": -60, "age": 10}
+            {"ap_mac": ap1, "bssid": "02:00:00:00:ee:03", "essid": "nb-2g5", "radio": "ng", "channel": 5, "bw": 20, "signal": -60, "last_seen": now_s - 10},
+            {"ap_mac": ap1, "bssid": "02:00:00:00:ee:04", "essid": "nb-6e5", "radio": "6e", "channel": 5, "bw": 80, "signal": -60, "last_seen": now_s - 10},
+            {"ap_mac": ap2, "bssid": "02:00:00:00:ee:05", "essid": "nb-2g5b", "radio": "ng", "channel": 5, "bw": 20, "signal": -60, "last_seen": now_s - 10}
         ]}),
     );
     let r_ambig = run_rules(&ambig_cci, &rs, Some(NOW));
@@ -6872,8 +6875,9 @@ fn strong_sightings_that_cannot_be_assessed_are_reported_even_with_no_finding() 
             .map(|i| i.reason.clone())
             .collect()
     };
+    let now_s = NOW / 1_000;
     let row = |extra: Value| {
-        let mut row = json!({"ap_mac": ap, "radio": "ng", "age": 20});
+        let mut row = json!({"ap_mac": ap, "radio": "ng", "last_seen": now_s - 20});
         for (k, v) in extra.as_object().unwrap() {
             row[k] = v.clone();
         }
@@ -6921,11 +6925,11 @@ fn strong_sightings_that_cannot_be_assessed_are_reported_even_with_no_finding() 
     // stale weak one and a stale one on another band are not among them.
     let mut stale_other_band = row(json!({"channel": 36, "bw": 20, "signal": -50}));
     stale_other_band["radio"] = json!("na");
-    stale_other_band["age"] = json!(900);
+    stale_other_band["last_seen"] = json!(now_s - 900);
     let mut stale_weak = row(json!({"channel": 6, "bw": 20, "signal": -90}));
-    stale_weak["age"] = json!(900);
+    stale_weak["last_seen"] = json!(now_s - 900);
     let mut stale_strong = row(json!({"channel": 6, "bw": 20, "signal": -50}));
-    stale_strong["age"] = json!(900);
+    stale_strong["last_seen"] = json!(now_s - 900);
     let r = run(json!([
         row(json!({"channel": 6, "bw": 20, "signal": -55})),
         stale_other_band,
@@ -7012,14 +7016,15 @@ fn an_old_sighting_on_this_channel_is_reported_when_nothing_current_overlaps() {
     let rs = Ruleset::embedded().unwrap();
     let rule = "capacity.neighbor_cci_strong";
     let ap = "02:00:00:00:fe:01";
-    let run = |channel: u32, age: u64| {
+    let now_s = NOW / 1_000;
+    let run = |channel: u32, seen_ago: u64| {
         let snap = overlap_snapshot(
             json!([ap_device(
                 ap,
                 "ap-1",
                 json!([{"name": "wifi0", "radio": "ng", "channel": 6, "bw": 20}])
             )]),
-            json!([{"ap_mac": ap, "radio": "ng", "channel": channel, "bw": 20, "signal": -50, "age": age}]),
+            json!([{"ap_mac": ap, "radio": "ng", "channel": channel, "bw": 20, "signal": -50, "age": 12, "last_seen": now_s - seen_ago}]),
         );
         let r = run_rules(&snap, &rs, Some(NOW));
         (
@@ -7032,8 +7037,9 @@ fn an_old_sighting_on_this_channel_is_reported_when_nothing_current_overlaps() {
         )
     };
 
-    // Strong, on this very channel, last heard 301 seconds ago. Too old to
-    // call current, and not something to pass over either.
+    // Strong, on this very channel, last heard 301 seconds ago (even with
+    // vendor `age: 12`). Too old to call current, and not something to pass
+    // over either.
     let (findings, notes) = run(6, 301);
     assert_eq!(findings, 0);
     assert_eq!(notes.len(), 1, "{notes:#?}");
@@ -7055,7 +7061,7 @@ fn an_old_sighting_on_this_channel_is_reported_when_nothing_current_overlaps() {
             "ap-1",
             json!([{"name": "wifi0", "radio": "ng", "channel": 6, "bw": 20}])
         )]),
-        json!([{"ap_mac": ap, "radio": "ng", "channel": 6, "signal": -50, "age": 301}]),
+        json!([{"ap_mac": ap, "radio": "ng", "channel": 6, "signal": -50, "age": 12, "last_seen": now_s - 301}]),
     );
     let r = run_rules(&snap, &rs, Some(NOW));
     let notes: Vec<_> = r
@@ -7076,6 +7082,175 @@ fn an_old_sighting_on_this_channel_is_reported_when_nothing_current_overlaps() {
 }
 
 #[test]
+fn neighbor_cci_strong_uses_last_seen_not_frozen_vendor_age_and_keeps_off_channel_candidates() {
+    let rs = Ruleset::embedded().unwrap();
+    let rule = "capacity.neighbor_cci_strong";
+    let ap = "02:00:00:00:fe:55";
+    let now_s = NOW / 1_000;
+    let dev = || {
+        json!([ap_device(
+            ap,
+            "ap-1",
+            json!([{
+                "name": "wifi1", "radio": "na", "channel": 36, "bw": 40,
+                "cu_total": 55, "cu_self_rx": 5, "cu_self_tx": 5, "tx_retries_pct": 15.0
+            }])
+        )])
+    };
+
+    // 1. Issue #5 repro: frozen vendor `age: 15` with `last_seen` 1 hour ago
+    //    must be treated as stale (no Warn/Info finding), NOT "verified fresh".
+    let stale_with_small_age = overlap_snapshot(
+        dev(),
+        json!([{
+            "ap_mac": ap, "bssid": "aa:11:22:33:44:91", "essid": "SoftAP-Off",
+            "radio": "na", "channel": 36, "bw": 40, "signal": -58,
+            "age": 15, "last_seen": now_s - 3_600
+        }]),
+    );
+    let r = run_rules(&stale_with_small_age, &rs, Some(NOW));
+    assert!(
+        !r.findings.iter().any(|f| f.rule == rule),
+        "{:#?}",
+        r.findings
+    );
+    assert!(
+        r.indeterminate
+            .iter()
+            .any(|i| i.rule == rule && i.reason.contains("more than 300s ago")),
+        "{:#?}",
+        r.indeterminate
+    );
+
+    // 2. Live 11.1.61 older-row shape: `age` omitted, only `last_seen` present
+    //    (1 hour old) -> must also be excluded as stale, NOT `age unknown`.
+    let stale_without_age = overlap_snapshot(
+        dev(),
+        json!([{
+            "ap_mac": ap, "bssid": "aa:11:22:33:44:92", "essid": "OldNoAge",
+            "radio": "na", "channel": 36, "bw": 40, "signal": -58,
+            "last_seen": now_s - 3_600
+        }]),
+    );
+    let r2 = run_rules(&stale_without_age, &rs, Some(NOW));
+    assert!(
+        !r2.findings.iter().any(|f| f.rule == rule),
+        "{:#?}",
+        r2.findings
+    );
+
+    // 3. Clockless snapshot and behind-clock skew (>5s) must report `age unknown`,
+    //    never clamp to `0s` / `verified fresh` (I6a / Rule 3).
+    let fresh_row = overlap_snapshot(
+        dev(),
+        json!([{
+            "ap_mac": ap, "bssid": "aa:11:22:33:44:93", "essid": "LiveNeighbor",
+            "radio": "na", "channel": 36, "bw": 40, "signal": -60,
+            "age": 5, "last_seen": now_s - 20
+        }]),
+    );
+    let r_clockless = run_rules(&fresh_row, &rs, None);
+    let f_clockless = r_clockless
+        .findings
+        .iter()
+        .find(|f| f.rule == rule)
+        .expect("clockless sighting still evaluates with unknown age");
+    assert!(
+        f_clockless
+            .summary
+            .contains("0 verified fresh, 1 age unknown"),
+        "{}",
+        f_clockless.summary
+    );
+
+    let skewed_row = overlap_snapshot(
+        dev(),
+        json!([{
+            "ap_mac": ap, "bssid": "aa:11:22:33:44:94", "essid": "Skewed",
+            "radio": "na", "channel": 36, "bw": 40, "signal": -60,
+            "last_seen": now_s + 60
+        }]),
+    );
+    let r_skewed = run_rules(&skewed_row, &rs, Some(NOW));
+    let f_skewed = r_skewed
+        .findings
+        .iter()
+        .find(|f| f.rule == rule)
+        .expect("skewed sighting falls back to age unknown");
+    assert!(
+        f_skewed.summary.contains("0 verified fresh, 1 age unknown"),
+        "{}",
+        f_skewed.summary
+    );
+
+    // Small NTP forward jitter (3s <= 5s) still counts as verified fresh.
+    let ntp_jitter_row = overlap_snapshot(
+        dev(),
+        json!([{
+            "ap_mac": ap, "bssid": "aa:11:22:33:44:95", "essid": "NtpJitter",
+            "radio": "na", "channel": 36, "bw": 40, "signal": -60,
+            "last_seen": now_s + 3
+        }]),
+    );
+    let r_ntp = run_rules(&ntp_jitter_row, &rs, Some(NOW));
+    let f_ntp = r_ntp
+        .findings
+        .iter()
+        .find(|f| f.rule == rule)
+        .expect("small NTP jitter should verify fresh");
+    assert!(
+        f_ntp.summary.contains("1 verified fresh, 0 age unknown"),
+        "{}",
+        f_ntp.summary
+    );
+
+    // 4. Off-channel background-scan cadence protection: a strong neighbor on
+    //    candidate ch149@40 last heard 58 minutes ago (3,500s > 300s) MUST still
+    //    disqualify ch149 from "channels with no strong overlapping sighting".
+    let off_channel_sweep = overlap_snapshot(
+        dev(),
+        json!([
+            {
+                "ap_mac": ap, "bssid": "aa:11:22:33:44:96", "essid": "ActiveOn36",
+                "radio": "na", "channel": 36, "bw": 40, "signal": -60,
+                "age": 10, "last_seen": now_s - 25
+            },
+            {
+                "ap_mac": ap, "bssid": "aa:11:22:33:44:97", "essid": "HourlySweepOn149",
+                "radio": "na", "channel": 149, "bw": 40, "signal": -58,
+                "age": 14, "last_seen": now_s - 3_500
+            }
+        ]),
+    );
+    let r_off = run_rules(&off_channel_sweep, &rs, Some(NOW));
+    let f_off = r_off
+        .findings
+        .iter()
+        .find(|f| f.rule == rule)
+        .expect("active neighbor on ch36 must fire");
+    let cand_ev = f_off
+        .evidence()
+        .iter()
+        .find(|e| e.name == "channels with no strong overlapping sighting in this scan")
+        .expect("candidate evidence");
+    let unobserved_prefix = cand_ev
+        .value
+        .split(" of the candidates")
+        .next()
+        .unwrap_or(&cand_ev.value);
+    assert!(
+        !unobserved_prefix.contains("149"),
+        "58m-old strong off-channel sweep on ch149 was falsely recommended as unoccupied: {}",
+        cand_ev.value
+    );
+    assert!(
+        unobserved_prefix.contains("157"),
+        "control: genuinely unseen ch157 should remain a candidate: {}",
+        cand_ev.value
+    );
+}
+
+#[test]
 fn a_sighting_whose_band_cannot_be_told_is_never_described_as_on_this_band() {
     let rs = Ruleset::embedded().unwrap();
     let rule = "capacity.neighbor_cci_strong";
@@ -7090,11 +7265,12 @@ fn a_sighting_whose_band_cannot_be_told_is_never_described_as_on_this_band() {
 
     // A finding from one fresh sighting on the band, beside an old strong
     // one that names no band: the count it lands in must not claim a band.
+    let now_s = NOW / 1_000;
     let snap = overlap_snapshot(
         device(),
         json!([
-            {"ap_mac": ap, "radio": "ng", "channel": 6, "bw": 20, "signal": -55, "age": 5},
-            {"ap_mac": ap, "channel": 6, "bw": 20, "signal": -50, "age": 900}
+            {"ap_mac": ap, "radio": "ng", "channel": 6, "bw": 20, "signal": -55, "last_seen": now_s - 5},
+            {"ap_mac": ap, "channel": 6, "bw": 20, "signal": -50, "last_seen": now_s - 900}
         ]),
     );
     let r = run_rules(&snap, &rs, Some(NOW));

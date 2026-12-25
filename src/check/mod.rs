@@ -1396,7 +1396,13 @@ impl CheckAccumulator {
             }
         }
         if want_neighbor_cci {
-            rule_neighbor_cci_strong(responses, decoded.as_deref(), ruleset, &mut report);
+            rule_neighbor_cci_strong(
+                responses,
+                decoded.as_deref(),
+                collected_at_ms,
+                ruleset,
+                &mut report,
+            );
         }
 
         if want(RULE_OPTIMIZER_STATE) {

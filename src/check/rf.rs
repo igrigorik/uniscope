@@ -6,7 +6,7 @@ use serde_json::{Map, Value};
 
 use crate::fields::{
     Radio, band_of_frequency_mhz, canonical_band, channel_freq_range_mhz_resolved, clients,
-    device_display_names, devices, neighbors, ranges_overlap,
+    device_display_names, devices, neighbor_seen_ago_secs, neighbors, ranges_overlap,
 };
 
 use super::{
@@ -1363,12 +1363,18 @@ pub(super) const RULE_NEIGHBOR_CCI_STRONG: &str = "capacity.neighbor_cci_strong"
 /// Strong external neighboring BSS overlap heard from an AP's exact vantage
 /// (`stat/rogueap` joined to `stat/device` on `neighbor.ap_mac == radio.device.mac`).
 ///
-/// Ignores stale sightings (`age > 300s`). `Info` by default; upgraded to `Warn`
-/// ONLY when that same `(device, radio)` also shows elevated `airtime_not_self`
-/// or `tx_retries_pct`. Reports clean standard channels from THAT AP's vantage.
+/// Active co-channel overlap requires `last_seen` within `300s` of snapshot
+/// `collected_at_ms` (Measured on UniFi 11.1.61: on-channel strong sightings
+/// have median elapsed age `27s`, whereas vendor `age` stays frozen in `0..=29s`
+/// at `report_time` and is omitted on older rows). Off-channel candidate-channel
+/// exclusion keeps all strong placed sightings in the scan because AP background
+/// sweeps refresh off-channel neighbors roughly hourly (Measured median `3,502s`
+/// on 11.1.61). `Info` by default; upgraded to `Warn` ONLY when that same
+/// `(device, radio)` also shows elevated `airtime_not_self` or `tx_retries_pct`.
 pub(super) fn rule_neighbor_cci_strong(
     responses: &Map<String, Value>,
     radios: Option<&[Radio]>,
+    collected_at_ms: Option<u64>,
     ruleset: &crate::ruleset::Ruleset,
     report: &mut CheckReport,
 ) {
@@ -1457,7 +1463,15 @@ pub(super) fn rule_neighbor_cci_strong(
         let mut stale_count = 0usize;
         let mut unknown_width_count = 0usize;
         let mut unplaced_count = 0usize;
-        let mut fresh_strong: Vec<(&crate::fields::NeighborBss, f64, (u32, u32), u32)> = Vec::new();
+        type StrongSighting<'a> = (
+            &'a crate::fields::NeighborBss,
+            f64,
+            (u32, u32),
+            u32,
+            Option<u64>,
+        );
+        let mut active_strong: Vec<StrongSighting<'_>> = Vec::new();
+        let mut candidate_strong_ranges: Vec<(u32, u32)> = Vec::new();
         for n in &all_neighbors {
             if n.ap_mac != radio.device.mac {
                 continue;
@@ -1483,13 +1497,16 @@ pub(super) fn rule_neighbor_cci_strong(
             if n_sig < cci_threshold {
                 continue;
             }
-            if n.age_secs.is_some_and(|a| a > STALE_AGE_SECS) {
+            let seen_ago = neighbor_seen_ago_secs(n.last_seen_secs, collected_at_ms);
+            if seen_ago.is_some_and(|a| a > STALE_AGE_SECS) {
                 stale_count += 1;
                 // An old sighting that sat on this radio's frequencies is
                 // worth a word when nothing current overlaps: whether it is
                 // still there is unknown. So is one that cannot be placed,
-                // since it may have sat here. One that sat elsewhere is only
-                // counted.
+                // since it may have sat here. Any placed strong sighting still
+                // disqualifies off-channel candidate recommendations because
+                // AP off-channel background scans run roughly hourly (Measured:
+                // median 3,502s on UniFi 11.1.61).
                 let placed = n
                     .channel
                     .zip(n.width_mhz.filter(|&w| w > 0))
@@ -1503,8 +1520,12 @@ pub(super) fn rule_neighbor_cci_strong(
                         )
                     });
                 match placed {
-                    Some(range) if ranges_overlap(radio_range, range) => stale_overlapping += 1,
-                    Some(_) => {}
+                    Some(range) => {
+                        candidate_strong_ranges.push(range);
+                        if ranges_overlap(radio_range, range) {
+                            stale_overlapping += 1;
+                        }
+                    }
                     None => stale_unplaced += 1,
                 }
                 continue;
@@ -1527,7 +1548,8 @@ pub(super) fn rule_neighbor_cci_strong(
                 unplaced_count += 1;
                 continue;
             };
-            fresh_strong.push((n, n_sig, n_range, n_bw));
+            candidate_strong_ranges.push(n_range);
+            active_strong.push((n, n_sig, n_range, n_bw, seen_ago));
         }
 
         if heard == 0 {
@@ -1556,12 +1578,11 @@ pub(super) fn rule_neighbor_cci_strong(
         }
         evaluated_any = true;
 
-        let mut overlapping: Vec<(&crate::fields::NeighborBss, f64, (u32, u32), u32)> =
-            fresh_strong
-                .iter()
-                .copied()
-                .filter(|(_, _, n_range, _)| ranges_overlap(radio_range, *n_range))
-                .collect();
+        let mut overlapping: Vec<StrongSighting<'_>> = active_strong
+            .iter()
+            .copied()
+            .filter(|(_, _, n_range, _, _)| ranges_overlap(radio_range, *n_range))
+            .collect();
         if overlapping.is_empty() {
             let mut unassessed: Vec<String> = Vec::new();
             if unplaced_count > 0 {
@@ -1616,14 +1637,14 @@ pub(super) fn rule_neighbor_cci_strong(
 
         let verified_fresh_count = overlapping
             .iter()
-            .filter(|(n, ..)| n.age_secs.is_some_and(|a| a <= STALE_AGE_SECS))
+            .filter(|(.., seen_ago)| seen_ago.is_some_and(|a| a <= STALE_AGE_SECS))
             .count();
         let age_unknown_count = overlapping
             .iter()
-            .filter(|(n, ..)| n.age_secs.is_none())
+            .filter(|(.., seen_ago)| seen_ago.is_none())
             .count();
 
-        let (strongest, strongest_sig, _, strongest_bw) = overlapping[0];
+        let (strongest, strongest_sig, _, strongest_bw, _) = overlapping[0];
         let strongest_bssid = strongest.bssid.as_deref().unwrap_or("<unknown-bssid>");
         let strongest_essid = strongest
             .essid
@@ -1675,9 +1696,9 @@ pub(super) fn rule_neighbor_cci_strong(
         let unobserved_channels: Vec<String> = compared
             .iter()
             .filter(|(_, cand_range)| {
-                !fresh_strong
+                !candidate_strong_ranges
                     .iter()
-                    .any(|(_, _, n_range, _)| ranges_overlap(*cand_range, *n_range))
+                    .any(|n_range| ranges_overlap(*cand_range, *n_range))
             })
             .map(|(c, _)| c.to_string())
             .collect();
@@ -1741,9 +1762,10 @@ pub(super) fn rule_neighbor_cci_strong(
                 "strong overlapping neighbors",
                 format!(
                     "{} sighting(s) >= {cci_threshold:.1} dBm ({verified_fresh_count} verified \
-                     fresh with age <= {STALE_AGE_SECS}s, {age_unknown_count} with age unknown; \
+                     fresh with last_seen within {STALE_AGE_SECS}s of snapshot, \
+                     {age_unknown_count} with age unknown; \
                      also at that strength, on this band or on no band that could be told, \
-                     and not compared: {stale_count} \
+                     and not compared as active overlap: {stale_count} \
                      stale > {STALE_AGE_SECS}s, {unknown_width_count} with no channel width, \
                      {unplaced_count} that could not be placed; {no_signal_count} more had no \
                      signal reading)",
@@ -1780,7 +1802,7 @@ pub(super) fn rule_neighbor_cci_strong(
                 .iter()
                 .skip(1)
                 .take(4)
-                .map(|(n, sig, _, bw)| {
+                .map(|(n, sig, _, bw, _)| {
                     format!(
                         "{} ({}, ch {} @ {bw} MHz, {sig:.1} dBm)",
                         n.bssid.as_deref().unwrap_or("<unknown>"),

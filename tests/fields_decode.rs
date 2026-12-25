@@ -768,6 +768,45 @@ fn neighbor_wlan_and_health_decoders_pin_against_the_corpus() {
     assert_eq!(first.noise, Some(Dbm::new(-96.0)));
     let snr: Option<Db> = first.snr;
     assert_eq!(snr, Some(Db::new(12.0)));
+    assert_eq!(first.last_seen_secs, Some(1_787_416_279));
+    // Every row in the committed rogue.json fixture carries last_seen (even when
+    // vendor `age` is frozen at report_time - last_seen <= 29s).
+    assert!(nbs.iter().all(|n| n.last_seen_secs.is_some()));
+
+    // neighbor_seen_ago_secs: boundaries, NTP skew tolerance, clockless, behind-clock, overflow.
+    assert_eq!(
+        uniscope::fields::neighbor_seen_ago_secs(Some(1_000), Some(1_000_000)),
+        Some(0)
+    );
+    assert_eq!(
+        uniscope::fields::neighbor_seen_ago_secs(Some(1_000), Some(1_300_000)),
+        Some(300)
+    );
+    assert_eq!(
+        uniscope::fields::neighbor_seen_ago_secs(Some(1_000), Some(1_301_000)),
+        Some(301)
+    );
+    // Minor forward NTP skew (<= 5s) resolves to 0s; larger skew fails closed to None (I6a).
+    assert_eq!(
+        uniscope::fields::neighbor_seen_ago_secs(Some(1_005), Some(1_000_000)),
+        Some(0)
+    );
+    assert_eq!(
+        uniscope::fields::neighbor_seen_ago_secs(Some(1_006), Some(1_000_000)),
+        None
+    );
+    assert_eq!(
+        uniscope::fields::neighbor_seen_ago_secs(None, Some(1_000_000)),
+        None
+    );
+    assert_eq!(
+        uniscope::fields::neighbor_seen_ago_secs(Some(1_000), None),
+        None
+    );
+    assert_eq!(
+        uniscope::fields::neighbor_seen_ago_secs(Some(u64::MAX), Some(1_000_000)),
+        None
+    );
 
     // 2. rest_wlanconf -> wlans(): secret-free projection never exposes x_passphrase.
     let wlan_rows = uniscope::fields::wlans(&responses).expect("rest_wlanconf present");
