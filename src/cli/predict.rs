@@ -79,14 +79,14 @@ pub(crate) fn run(args: PredictArgs, global: GlobalArgs) -> ExitCode {
         );
         return ExitCode::from(2);
     }
-    if !uniscope::series::metrics().contains(&args.expect_metric.as_str()) {
+    let Some(expect_spec) = uniscope::series::spec_for(&args.expect_metric) else {
         diag!(
             "uniscope: unknown metric {:?}; implemented: {}",
             args.expect_metric,
             uniscope::series::metrics().join(", ")
         );
         return ExitCode::from(2);
-    }
+    };
     if args.expect_min_samples == 0 {
         diag!("uniscope: --expect-min-samples 0 means an empty corpus satisfies this prediction");
         return ExitCode::from(2);
@@ -104,21 +104,64 @@ pub(crate) fn run(args: PredictArgs, global: GlobalArgs) -> ExitCode {
         Ok(ctx) => ctx,
         Err(code) => return code,
     };
-    let corpus = match SnapshotCorpus::load(&data_dir, &site, !args.json) {
-        Ok(c) => c,
+    let progress = super::Progress::new("loading snapshots", !args.json);
+    let mut series_acc = uniscope::series::SeriesAccumulator::new(expect_spec);
+    let mut latest_pair: Option<(uniscope::log::SnapshotRef, uniscope::log::Snapshot)> = None;
+    let mut earliest_clocked_ms: Option<u64> = None;
+    let mut clockless_snapshots = 0usize;
+    let target_subject = args.expect_subject.as_str();
+
+    let summary = match SnapshotCorpus::stream_mapped_since_with_progress(
+        &data_dir,
+        &site,
+        None,
+        true,
+        &|name| name == expect_spec.surface,
+        &progress,
+        &|reference, snapshot, is_newest| {
+            let input = uniscope::series::SeriesInput::of(&reference, &snapshot);
+            let rows = uniscope::series::extract_metric_rows_filtered(&input, expect_spec, |id| {
+                id == target_subject
+            });
+            let collected_at_ms = snapshot.collected_at_ms;
+            let newest = is_newest.then_some((reference, snapshot));
+            (collected_at_ms, rows, newest)
+        },
+        |batch| {
+            for (collected_at_ms, rows, newest) in batch {
+                match collected_at_ms {
+                    Some(ms) => {
+                        earliest_clocked_ms = Some(earliest_clocked_ms.map_or(ms, |e| e.min(ms)));
+                    }
+                    None => clockless_snapshots += 1,
+                }
+                if let Some(pair) = newest {
+                    latest_pair = Some(pair);
+                }
+                series_acc.push_extracted(rows);
+            }
+        },
+    ) {
+        Ok(s) => {
+            progress.finish();
+            s
+        }
         Err(e) => {
+            progress.finish();
             diag!("uniscope: {e}");
             return ExitCode::from(2);
         }
     };
-    if corpus.total_snapshots() == 0 {
+    let total_snapshots =
+        summary.total_loaded + summary.unreadable.len() + summary.excluded_before_since;
+    if total_snapshots == 0 {
         diag!(
             "uniscope: no snapshot in this log, so a claim cannot be validated and the \
              record would have no clock — run `collect --snapshot` first"
         );
         return ExitCode::from(2);
     }
-    if let Some((r, e)) = corpus.unreadable.first() {
+    if let Some((r, e)) = summary.unreadable.first() {
         diag!(
             "uniscope: unreadable snapshot {}: {e} — refusing to risk back-dating a \
              prediction against an older artifact",
@@ -126,7 +169,7 @@ pub(crate) fn run(args: PredictArgs, global: GlobalArgs) -> ExitCode {
         );
         return ExitCode::from(2);
     }
-    let Some((latest, snapshot)) = corpus.loaded.last() else {
+    let Some((latest, snapshot)) = latest_pair else {
         diag!("uniscope: no readable snapshot in this log");
         return ExitCode::from(2);
     };
@@ -296,45 +339,43 @@ pub(crate) fn run(args: PredictArgs, global: GlobalArgs) -> ExitCode {
         }
     }
 
-    let series_inputs: Vec<uniscope::series::SeriesInput> = corpus
-        .loaded
-        .iter()
-        .map(|(r, s)| uniscope::series::SeriesInput::of(r, s))
-        .collect();
-    let baseline = uniscope::series::build_named_from(
-        &series_inputs,
-        &args.expect_subject,
-        &args.expect_metric,
-    )
-    .and_then(|s| {
+    let baseline = {
+        let s = series_acc.build(&args.expect_subject);
         let vals = uniscope::series::usable_values(&s);
-        let (min, max) = (*vals.first()?, *vals.last()?);
-        let p10 = uniscope::grade::quantile(&vals, 0.10)?;
-        let q25 = uniscope::grade::quantile(&vals, 0.25)?;
-        let median = uniscope::grade::quantile(&vals, 0.50)?;
-        let q75 = uniscope::grade::quantile(&vals, 0.75)?;
-        let p90 = uniscope::grade::quantile(&vals, 0.90)?;
-        let iqr = q75 - q25;
-        let band_to_iqr_ratio = match (args.expect_above, args.expect_below) {
-            (Some(lo), Some(hi)) if iqr > 0.0 => Some((hi - lo) / iqr),
-            _ => None,
-        };
-        Some(uniscope::attribute::BaselineDispersion {
-            samples: vals.len(),
-            min,
-            p10: Some(p10),
-            q25,
-            median,
-            q75,
-            p90: Some(p90),
-            max,
-            iqr,
-            band_to_iqr_ratio,
-        })
-    });
+        vals.first()
+            .copied()
+            .zip(vals.last().copied())
+            .and_then(|(min, max)| {
+                let p10 = uniscope::grade::quantile(&vals, 0.10)?;
+                let q25 = uniscope::grade::quantile(&vals, 0.25)?;
+                let median = uniscope::grade::quantile(&vals, 0.50)?;
+                let q75 = uniscope::grade::quantile(&vals, 0.75)?;
+                let p90 = uniscope::grade::quantile(&vals, 0.90)?;
+                let iqr = q75 - q25;
+                let band_to_iqr_ratio = match (args.expect_above, args.expect_below) {
+                    (Some(lo), Some(hi)) if iqr > 0.0 => Some((hi - lo) / iqr),
+                    _ => None,
+                };
+                Some(uniscope::attribute::BaselineDispersion {
+                    samples: vals.len(),
+                    min,
+                    p10: Some(p10),
+                    q25,
+                    median,
+                    q75,
+                    p90: Some(p90),
+                    max,
+                    iqr,
+                    band_to_iqr_ratio,
+                })
+            })
+    };
 
-    let (refs, all_snapshots): (Vec<_>, Vec<_>) = corpus.loaded.into_iter().unzip();
-    let subjects = uniscope::series::subjects(&all_snapshots, &args.expect_metric);
+    let subjects: Vec<String> = series_acc
+        .subjects()
+        .into_iter()
+        .map(str::to_string)
+        .collect();
     // Skipping validation when the metric's surface is absent would be a guard
     // that cannot fail: the subject is unverifiable AND the prediction is
     // ungradeable, which is a stronger reason to refuse, not a weaker one.
@@ -356,32 +397,21 @@ pub(crate) fn run(args: PredictArgs, global: GlobalArgs) -> ExitCode {
         return ExitCode::from(2);
     }
 
-    let earliest_clocked_ms = all_snapshots
-        .iter()
-        .filter_map(|s| s.collected_at_ms)
-        .min()
-        .unwrap_or(recorded_at_ms);
+    let earliest_clocked_ms = earliest_clocked_ms.unwrap_or(recorded_at_ms);
     let full_window_precedes_anchor = recorded_at_ms.saturating_sub(earliest_clocked_ms) >= by_ms;
-    let trailing_summary = refs.last().and_then(|anchor_ref| {
-        let clockless_snapshots = all_snapshots
-            .iter()
-            .filter(|s| s.collected_at_ms.is_none())
-            .count();
+    let trailing_summary = {
         let sel = uniscope::series::SeriesSelection::trailing(
             by_ms,
             recorded_at_ms,
-            anchor_ref,
+            &latest,
             clockless_snapshots,
         );
-        uniscope::series::build_named_selected(
-            &refs,
-            &all_snapshots,
-            &args.expect_subject,
-            &args.expect_metric,
-            sel,
+        Some(
+            series_acc
+                .build_selected(&args.expect_subject, Some(sel))
+                .summary,
         )
-        .map(|s| s.summary)
-    });
+    };
     match &trailing_summary {
         Some(None) => {
             diag!(

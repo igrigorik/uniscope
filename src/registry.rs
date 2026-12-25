@@ -245,6 +245,60 @@ impl Endpoint {
         }
     }
 
+    /// Whether historical (non-newest) snapshots need this endpoint during
+    /// longitudinal `check` evaluation. Exhaustive match (same rot-proofing
+    /// pattern as [`Endpoint::is_config`] and [`Endpoint::in_snapshot_plan`]):
+    /// adding a registry variant fails to compile until its longitudinal
+    /// requirement is declared, and [`Endpoint::is_check_history_surface`]
+    /// exposes the name predicate for filtered snapshot loading.
+    ///
+    /// Predicate-only surfaces (`stat_rogueap`, `rest_wlanconf`,
+    /// `rest_networkconf`, `get_setting`, `stat_sysinfo`) are still read in
+    /// full on the newest snapshot and by `diff`/`history`/`inspect`.
+    pub fn in_check_history(&self) -> bool {
+        match self {
+            Endpoint::StatDevice
+            | Endpoint::StatSta
+            | Endpoint::StatHealth
+            | Endpoint::ReportHourlyAp
+            | Endpoint::ReportHourlyUser => true,
+            Endpoint::SelfSites
+            | Endpoint::StatRogueAp
+            | Endpoint::RestWlanConf
+            | Endpoint::RestNetworkConf
+            | Endpoint::GetSetting
+            | Endpoint::StatSysinfo
+            | Endpoint::SystemLogAll
+            | Endpoint::SystemLogAdminActivity
+            | Endpoint::SystemLogDeviceAlert
+            | Endpoint::SystemLogClientConnection { .. } => false,
+        }
+    }
+
+    /// Resolve a snapshot response surface name back to its [`Endpoint`], or
+    /// `None` for non-snapshot or unknown names.
+    pub fn from_snapshot_surface(surface_name: &str) -> Option<Endpoint> {
+        match surface_name {
+            "stat_device" => Some(Endpoint::StatDevice),
+            "stat_sta" => Some(Endpoint::StatSta),
+            "stat_health" => Some(Endpoint::StatHealth),
+            "stat_rogueap" => Some(Endpoint::StatRogueAp),
+            "rest_wlanconf" => Some(Endpoint::RestWlanConf),
+            "rest_networkconf" => Some(Endpoint::RestNetworkConf),
+            "get_setting" => Some(Endpoint::GetSetting),
+            "stat_sysinfo" => Some(Endpoint::StatSysinfo),
+            "report_hourly_ap" => Some(Endpoint::ReportHourlyAp),
+            "report_hourly_user" => Some(Endpoint::ReportHourlyUser),
+            _ => None,
+        }
+    }
+
+    /// True when `surface_name` is a snapshot response key needed by
+    /// longitudinal `check` rules (delegates to [`Endpoint::in_check_history`]).
+    pub fn is_check_history_surface(surface_name: &str) -> bool {
+        Self::from_snapshot_surface(surface_name).is_some_and(|ep| ep.in_check_history())
+    }
+
     /// Whether this endpoint's payload is configuration wholesale — the
     /// vendor's `rest/*` family. The match is deliberately EXHAUSTIVE with no
     /// wildcard: adding a registry variant does not compile until it declares

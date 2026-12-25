@@ -34,44 +34,59 @@ pub(crate) fn run(args: HistoryArgs, global: GlobalArgs) -> ExitCode {
         Err(code) => return code,
     };
     let progress = super::Progress::new("loading snapshots", !args.json);
-    let corpus =
-        match SnapshotCorpus::load_since_with_progress(&data_dir, &site, since_ms, &progress) {
-            Ok(c) => c,
-            Err(e) => {
-                progress.finish();
-                diag!("uniscope: {e}");
-                return ExitCode::from(2);
-            }
-        };
-    let excluded_before_since = corpus.excluded_before_since;
-    // A snapshot with no clock cannot be placed on a time axis, and guessing one
-    // would put a fabricated bracket around a real change.
-    let mut loaded: Vec<(u64, uniscope::log::Snapshot)> = Vec::new();
+    let mut acc = uniscope::history::HistoryAccumulator::new(&ruleset);
     let mut clockless = 0usize;
-    for (_, s) in corpus.loaded {
-        match s.collected_at_ms {
-            Some(t) => loaded.push((t, s)),
-            None => clockless += 1,
+
+    // Stream only classified config surfaces (`ruleset.classify.keys()`),
+    // projecting inside worker threads and dropping raw snapshots immediately
+    // while retaining only O(1) active `Arc<Value>` projections for bridging.
+    let summary = match SnapshotCorpus::stream_mapped_since_with_progress(
+        &data_dir,
+        &site,
+        since_ms,
+        false,
+        &|name| ruleset.classify.contains_key(name),
+        &progress,
+        &|_reference, snapshot, _is_newest| {
+            snapshot
+                .collected_at_ms
+                .map(|at_ms| uniscope::history::project_snapshot(at_ms, &snapshot, &ruleset))
+        },
+        |batch| {
+            for item in batch {
+                match item {
+                    Some(projected) => acc.push(projected),
+                    None => clockless += 1,
+                }
+            }
+        },
+    ) {
+        Ok(s) => s,
+        Err(e) => {
+            progress.finish();
+            diag!("uniscope: {e}");
+            return ExitCode::from(2);
         }
-    }
-    if loaded.len() < 2 {
+    };
+    let excluded_before_since = summary.excluded_before_since;
+    if acc.snapshots() < 2 {
         progress.finish();
         if let Some(spec) = args.since.as_deref() {
             diag!(
                 "uniscope: need at least 2 clock-carrying snapshots inside --since {spec:?} to see a change; {} matched ({excluded_before_since} older snapshot(s) excluded)",
-                loaded.len()
+                acc.snapshots()
             );
         } else {
             diag!(
                 "uniscope: need at least 2 clock-carrying snapshots to see a change; this log has {}",
-                loaded.len()
+                acc.snapshots()
             );
         }
         return ExitCode::from(2);
     }
 
     progress.phase("building history");
-    let h = uniscope::history::build(&loaded, &ruleset);
+    let h = acc.finish();
     progress.finish();
     let shown: Vec<&uniscope::history::AddressHistory> = match &args.filter {
         None => h.addresses.iter().collect(),

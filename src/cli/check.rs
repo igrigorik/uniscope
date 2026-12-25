@@ -12,7 +12,7 @@ use super::{
 const CHECK_INTERVALS_SHOWN: usize = 5;
 
 fn summarize_check_corpus(
-    loaded: &[(uniscope::log::SnapshotRef, uniscope::log::Snapshot)],
+    loaded: &[(String, Option<u64>)],
     unreadable_snapshots: usize,
 ) -> uniscope::check::CheckCorpus {
     let first = loaded
@@ -23,7 +23,7 @@ fn summarize_check_corpus(
         .expect("check rejects an empty readable corpus");
     let stamps: Vec<u64> = loaded
         .iter()
-        .filter_map(|(_, snapshot)| snapshot.collected_at_ms)
+        .filter_map(|(_, collected_at_ms)| *collected_at_ms)
         .collect();
     // A missing artifact or clock means no complete time axis exists. Joining
     // the surrounding timestamps would claim nothing was recorded inside even
@@ -68,8 +68,8 @@ fn summarize_check_corpus(
     uniscope::check::CheckCorpus {
         readable_snapshots: loaded.len(),
         unreadable_snapshots,
-        first_snapshot_stamp: first.0.stamp.clone(),
-        last_snapshot_stamp: last.0.stamp.clone(),
+        first_snapshot_stamp: first.0.clone(),
+        last_snapshot_stamp: last.0.clone(),
         clocked_snapshots: stamps.len(),
         first_clock_ms: stamps.first().copied(),
         last_clock_ms: stamps.last().copied(),
@@ -369,38 +369,59 @@ pub(crate) fn run(args: CheckArgs, global: GlobalArgs) -> ExitCode {
         Err(code) => return code,
     };
 
+    let selected_ids = rule_selection.as_ref().map(|s| &s.ids);
+    let want = |id: &str| selected_ids.is_none_or(|s| s.contains(id));
+    let plan = uniscope::check::CheckPlan::new(selected_ids);
+    let needed_surfaces = plan.needed_surfaces();
+
     let progress = Progress::new("loading snapshots", !args.json);
     // Predicate-only `--rule` selection without `--since` needs only the newest
     // snapshot (`O(1)` decompression regardless of corpus length). If the newest
-    // archive on disk is corrupt (`Err`), fall back to `load_since_with_progress`
-    // so the newest readable snapshot is selected and the corrupt file reported.
+    // archive on disk is corrupt (`Err`), fall back to the streaming loader so
+    // the newest readable snapshot is selected and the corrupt file reported.
     let mut predicate_skipped_older: Option<usize> = None;
-    let corpus_data = if since_ms.is_none()
+    let mut acc = uniscope::check::CheckAccumulator::new(plan.clone());
+    let mut loaded_meta: Vec<(String, Option<u64>)> = Vec::new();
+    let mut newest_pair: Option<(uniscope::log::SnapshotRef, uniscope::log::Snapshot)> = None;
+    let (anomalies, unreadable_entries, excluded_before_since) = if since_ms.is_none()
         && rule_selection
             .as_ref()
             .is_some_and(|sel| sel.all_predicates)
         && let Ok(newest) = SnapshotCorpus::load_newest(&data_dir, &site)
     {
-        match newest.latest {
-            Some(pair) => {
-                predicate_skipped_older = Some(newest.total_listed.saturating_sub(1));
-                SnapshotCorpus {
-                    loaded: vec![pair],
-                    unreadable: Vec::new(),
-                    anomalies: newest.anomalies,
-                    excluded_before_since: 0,
-                }
-            }
-            None => SnapshotCorpus {
-                loaded: Vec::new(),
-                unreadable: Vec::new(),
-                anomalies: newest.anomalies,
-                excluded_before_since: 0,
-            },
+        if let Some((r, s)) = newest.latest {
+            predicate_skipped_older = Some(newest.total_listed.saturating_sub(1));
+            loaded_meta.push((r.stamp.clone(), s.collected_at_ms));
+            acc.push(plan.extract_snapshot(&uniscope::series::SeriesInput::of(&r, &s)));
+            newest_pair = Some((r, s));
         }
+        (newest.anomalies, Vec::new(), 0usize)
     } else {
-        match SnapshotCorpus::load_since_with_progress(&data_dir, &site, since_ms, &progress) {
-            Ok(c) => c,
+        match SnapshotCorpus::stream_mapped_since_with_progress(
+            &data_dir,
+            &site,
+            since_ms,
+            true,
+            &|name| needed_surfaces.contains(name),
+            &progress,
+            &|reference, snapshot, is_newest| {
+                let input = uniscope::series::SeriesInput::of(&reference, &snapshot);
+                let extract = plan.extract_snapshot(&input);
+                let meta = (reference.stamp.clone(), snapshot.collected_at_ms);
+                let newest = is_newest.then_some((reference, snapshot));
+                (meta, extract, newest)
+            },
+            |batch| {
+                for (meta, extract, newest) in batch {
+                    loaded_meta.push(meta);
+                    if let Some(pair) = newest {
+                        newest_pair = Some(pair);
+                    }
+                    acc.push(extract);
+                }
+            },
+        ) {
+            Ok(s) => (s.anomalies, s.unreadable, s.excluded_before_since),
             Err(e) => {
                 progress.finish();
                 diag!("uniscope: {e}");
@@ -408,17 +429,18 @@ pub(crate) fn run(args: CheckArgs, global: GlobalArgs) -> ExitCode {
             }
         }
     };
-    if !corpus_data.anomalies.is_empty() {
+    if !anomalies.is_empty() {
         progress.finish();
     }
-    for anomaly in &corpus_data.anomalies {
+    for anomaly in &anomalies {
         diag!(
             "note: {} — {}",
             uniscope::quiet::sanitize_terminal(&anomaly.path.display().to_string()),
             anomaly.reason
         );
     }
-    if corpus_data.total_snapshots() == 0 {
+    let total_snapshots = loaded_meta.len() + unreadable_entries.len() + excluded_before_since;
+    if total_snapshots == 0 {
         progress.finish();
         diag!(
             "uniscope: no snapshots for site {site:?} under {} — run `collect --snapshot` first",
@@ -426,12 +448,11 @@ pub(crate) fn run(args: CheckArgs, global: GlobalArgs) -> ExitCode {
         );
         return ExitCode::from(2);
     }
-    let unreadable: Vec<String> = corpus_data
-        .unreadable
+    let unreadable: Vec<String> = unreadable_entries
         .iter()
         .map(|(r, e)| format!("{}: {e}", r.stamp))
         .collect();
-    let Some((latest, snapshot)) = corpus_data.loaded.last() else {
+    let Some((ref latest, ref snapshot)) = newest_pair else {
         progress.finish();
         diag!(
             "uniscope: no snapshot under {} could be read — {} unreadable",
@@ -443,18 +464,16 @@ pub(crate) fn run(args: CheckArgs, global: GlobalArgs) -> ExitCode {
         }
         return ExitCode::from(2);
     };
-    let history: Vec<uniscope::series::SeriesInput> = corpus_data
-        .loaded
-        .iter()
-        .map(|(r, s)| uniscope::series::SeriesInput::of(r, s))
-        .collect();
 
-    let corpus = summarize_check_corpus(&corpus_data.loaded, unreadable.len());
-    let selected_ids = rule_selection.as_ref().map(|s| &s.ids);
-    let want = |id: &str| selected_ids.is_none_or(|s| s.contains(id));
+    let corpus = summarize_check_corpus(&loaded_meta, unreadable.len());
 
     progress.phase("evaluating rules");
-    let mut report = uniscope::check::run_rules_over_log_selected(&history, &ruleset, selected_ids);
+    let mut report = acc.finish(
+        &latest.stamp,
+        &snapshot.responses,
+        snapshot.collected_at_ms,
+        &ruleset,
+    );
     for u in &unreadable {
         // Not a silent skip: on the healthy `load_newest` fast-path `unreadable`
         // is empty; it is non-empty only when the newest archive on disk failed
@@ -736,7 +755,7 @@ pub(crate) fn run(args: CheckArgs, global: GlobalArgs) -> ExitCode {
             println!(
                 "window: --since {}  \u{00b7}  {} older snapshot(s) excluded",
                 uniscope::quiet::sanitize_terminal(spec),
-                corpus_data.excluded_before_since
+                excluded_before_since
             );
         }
         if let Some(sel) = &rule_selection {
@@ -812,7 +831,7 @@ pub(crate) fn run(args: CheckArgs, global: GlobalArgs) -> ExitCode {
                     corpus_obj.insert("since_ms".to_string(), serde_json::json!(dur_ms));
                     corpus_obj.insert(
                         "excluded_before_since".to_string(),
-                        serde_json::json!(corpus_data.excluded_before_since),
+                        serde_json::json!(excluded_before_since),
                     );
                 }
                 if let Some(skipped_older) = predicate_skipped_older

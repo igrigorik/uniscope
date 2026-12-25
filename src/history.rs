@@ -31,13 +31,14 @@
 //!   and nothing about timing, count, order, or non-occurrence inside.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
 
 use serde_json::Value;
 
 use crate::diff::{
     ChangeEvent, claimable_addresses_from_projection, diff_projections,
-    diff_snapshots_with_projections, projection_meta_moved_note,
+    projection_meta_moved_note_values, projection_meta_of,
 };
 use crate::log::{Snapshot, config_projection};
 use crate::ruleset::Ruleset;
@@ -223,35 +224,534 @@ fn surface_keys(projection: &Value) -> BTreeSet<String> {
         .unwrap_or_default()
 }
 
-/// Exact paths are comparable whenever their carrier was observed, including
-/// paths absent from that carrier. The global key set is retrospective on
-/// purpose: `None, None, value` contains two observed `None`s even though the
-/// path's spelling first appears in the last snapshot.
-fn comparable_key_ids(all_keys: &[AddressKey], carriers: &BTreeSet<CarrierKey>) -> Vec<usize> {
-    all_keys
-        .iter()
-        .enumerate()
-        .filter_map(|(id, (surface, entity_key, _))| {
-            // I28: watched addresses always belong to an identifiable row carrier.
-            entity_key
-                .as_ref()
-                .is_some_and(|key| carriers.contains(&(surface.clone(), key.clone())))
-                .then_some(id)
-        })
-        .collect()
+/// Record one carrier/surface observation into `(count, first, last,
+/// longest_interval)` coverage state.
+fn observe_coverage_entry(entry: &mut (usize, u64, u64, u64), at_ms: u64) {
+    if entry.0 == 0 {
+        *entry = (1, at_ms, at_ms, 0);
+    } else {
+        entry.3 = entry.3.max(at_ms.saturating_sub(entry.2));
+        entry.2 = at_ms;
+        entry.0 += 1;
+    }
 }
 
-/// Record one address observation by dense key id. Tuple: `(count, first, last,
-/// longest_interval)` with `count == 0` meaning never observed.
-fn observe_coverage_ids(coverage: &mut [(usize, u64, u64, u64)], key_ids: &[usize], at_ms: u64) {
-    for &id in key_ids {
-        let entry = &mut coverage[id];
-        if entry.0 == 0 {
-            *entry = (1, at_ms, at_ms, 0);
-        } else {
-            entry.3 = entry.3.max(at_ms.saturating_sub(entry.2));
-            entry.2 = at_ms;
-            entry.0 += 1;
+/// Compact projected snapshot produced on parallel worker threads so raw
+/// `Snapshot` responses can be dropped immediately before entering
+/// [`HistoryAccumulator`].
+pub struct ProjectedSnapshot {
+    at_ms: u64,
+    controller_version: Option<String>,
+    projection: Arc<Value>,
+    get_setting_meta: Option<Arc<Value>>,
+}
+
+/// Project one clocked snapshot for [`HistoryAccumulator`].
+pub fn project_snapshot(at_ms: u64, snapshot: &Snapshot, ruleset: &Ruleset) -> ProjectedSnapshot {
+    ProjectedSnapshot {
+        at_ms,
+        controller_version: snapshot.controller.version.clone(),
+        projection: Arc::new(config_projection(&snapshot.responses, ruleset)),
+        get_setting_meta: projection_meta_of(&snapshot.responses).map(Arc::new),
+    }
+}
+
+struct RetainedSnap {
+    index: usize,
+    at_ms: u64,
+    projection: Arc<Value>,
+    get_setting_meta: Option<Arc<Value>>,
+}
+
+struct PrevSnap {
+    index: usize,
+    at_ms: u64,
+    projection: Arc<Value>,
+    get_setting_meta: Option<Arc<Value>>,
+    surfaces: BTreeSet<String>,
+    carriers: BTreeSet<CarrierKey>,
+    self_notes_emitted: bool,
+}
+
+/// Streaming single-pass configuration transition accumulator.
+///
+/// Retains `Arc<Value>` projections ONLY for the immediately preceding snapshot
+/// and the snapshots currently referenced by `last_surface_seen` /
+/// `last_carrier_seen` (O(1) projections in log length even when every snapshot's
+/// `drift_hash` is distinct). Retrospective `held_samples` and `stable`/`baselines`
+/// coverage are derived exactly from per-carrier runs plus the small set of
+/// addresses that have transitioned at least once.
+pub struct HistoryAccumulator<'r> {
+    ruleset: &'r Ruleset,
+    snapshots: usize,
+    first_ms: Option<u64>,
+    last_ms: Option<u64>,
+    intervals: Vec<u64>,
+    version_runs: Vec<ControllerVersionObservationRun>,
+    grouped: BTreeMap<AddressKey, Vec<Transition>>,
+    notes: Vec<String>,
+    labels: BTreeMap<AddressKey, String>,
+    carrier_coverage: BTreeMap<CarrierKey, (usize, u64, u64, u64)>,
+    carrier_runs: BTreeMap<CarrierKey, (usize, u64, usize)>,
+    changed_key_runs: HashMap<AddressKey, (usize, u64, usize)>,
+    changed_keys_by_carrier: HashMap<CarrierKey, Vec<AddressKey>>,
+    last_carrier_seen: BTreeMap<CarrierKey, Arc<RetainedSnap>>,
+    last_surface_seen: BTreeMap<String, Arc<RetainedSnap>>,
+    prev: Option<PrevSnap>,
+}
+
+impl<'r> HistoryAccumulator<'r> {
+    pub fn new(ruleset: &'r Ruleset) -> Self {
+        HistoryAccumulator {
+            ruleset,
+            snapshots: 0,
+            first_ms: None,
+            last_ms: None,
+            intervals: Vec::new(),
+            version_runs: Vec::new(),
+            grouped: BTreeMap::new(),
+            notes: Vec::new(),
+            labels: BTreeMap::new(),
+            carrier_coverage: BTreeMap::new(),
+            carrier_runs: BTreeMap::new(),
+            changed_key_runs: HashMap::new(),
+            changed_keys_by_carrier: HashMap::new(),
+            last_carrier_seen: BTreeMap::new(),
+            last_surface_seen: BTreeMap::new(),
+            prev: None,
+        }
+    }
+
+    pub fn snapshots(&self) -> usize {
+        self.snapshots
+    }
+
+    fn push_version_run(&mut self, at_ms: u64, version: Option<String>) {
+        if let Some(last) = self.version_runs.last_mut()
+            && last.recorded_version.as_deref() == version.as_deref()
+        {
+            last.snapshot_count += 1;
+            last.last_snapshot_ms = at_ms;
+            return;
+        }
+        self.version_runs.push(ControllerVersionObservationRun {
+            recorded_version: version,
+            snapshot_count: 1,
+            first_snapshot_ms: at_ms,
+            last_snapshot_ms: at_ms,
+        });
+    }
+
+    fn push_note(&mut self, note: String) {
+        if !self.notes.contains(&note) {
+            self.notes.push(note);
+        }
+    }
+
+    fn flush_prev_to_last_seen(&mut self) {
+        let Some(prev) = self.prev.as_ref() else {
+            return;
+        };
+        let retained = Arc::new(RetainedSnap {
+            index: prev.index,
+            at_ms: prev.at_ms,
+            projection: Arc::clone(&prev.projection),
+            get_setting_meta: prev.get_setting_meta.clone(),
+        });
+        for carrier in &prev.carriers {
+            self.last_carrier_seen
+                .insert(carrier.clone(), Arc::clone(&retained));
+        }
+        for surface in &prev.surfaces {
+            self.last_surface_seen
+                .insert(surface.clone(), Arc::clone(&retained));
+        }
+    }
+
+    fn lookup_run(
+        &self,
+        key: &AddressKey,
+        expected_index: usize,
+        fallback_ms: u64,
+    ) -> (u64, usize) {
+        if !self.labels.contains_key(key) {
+            return (fallback_ms, 1);
+        }
+        let run = self.changed_key_runs.get(key).copied().or_else(|| {
+            let entity_key = key.1.as_ref()?;
+            self.carrier_runs
+                .get(&(key.0.clone(), entity_key.clone()))
+                .copied()
+        });
+        run.filter(|(index, _, _)| *index == expected_index)
+            .map(|(_, start_ms, samples)| (start_ms, samples))
+            .unwrap_or((fallback_ms, 1))
+    }
+
+    /// Feed one chronologically ordered projected snapshot.
+    pub fn push(&mut self, snap: ProjectedSnapshot) {
+        let current_index = self.snapshots;
+        let b_ms = snap.at_ms;
+        self.snapshots += 1;
+        if self.first_ms.is_none() {
+            self.first_ms = Some(b_ms);
+        }
+        if let Some(prev_ms) = self.last_ms {
+            self.intervals.push(b_ms.saturating_sub(prev_ms));
+        }
+        self.last_ms = Some(b_ms);
+        self.push_version_run(b_ms, snap.controller_version);
+
+        // First snapshot: seed labels, coverage, carrier runs, and prev.
+        let Some(prev) = self.prev.as_mut() else {
+            let watched = watched_addresses(&snap.projection, self.ruleset);
+            let surfaces = surface_keys(&snap.projection);
+            let carriers = carrier_keys(&watched);
+            for (surface, entity, entity_key, path) in watched {
+                self.labels.insert(
+                    (surface.clone(), entity_key, path.clone()),
+                    format_address(&surface, entity.as_deref(), &path),
+                );
+            }
+            for carrier in &carriers {
+                observe_coverage_entry(
+                    self.carrier_coverage.entry(carrier.clone()).or_default(),
+                    b_ms,
+                );
+                self.carrier_runs
+                    .insert(carrier.clone(), (current_index, b_ms, 1));
+            }
+            self.prev = Some(PrevSnap {
+                index: current_index,
+                at_ms: b_ms,
+                projection: snap.projection,
+                get_setting_meta: snap.get_setting_meta,
+                surfaces,
+                carriers,
+                self_notes_emitted: false,
+            });
+            return;
+        };
+
+        // Identical projection run: `changes` and `returning` are provably
+        // empty (`surfaces` and `carriers` matched at `pair_index`). Still
+        // check `get_setting.uniscope_projection` metadata and emit any
+        // self-diff surface notes once per run.
+        if *prev.projection == *snap.projection {
+            let meta_note = projection_meta_moved_note_values(
+                prev.get_setting_meta.as_deref(),
+                snap.get_setting_meta.as_deref(),
+            );
+            let self_notes = if !prev.self_notes_emitted {
+                let (self_changes, snotes) =
+                    diff_projections(&prev.projection, &prev.projection, self.ruleset);
+                debug_assert!(self_changes.is_empty());
+                prev.self_notes_emitted = true;
+                snotes
+            } else {
+                Vec::new()
+            };
+
+            prev.index = current_index;
+            prev.at_ms = b_ms;
+            prev.get_setting_meta = snap.get_setting_meta;
+
+            // Advance active carrier coverage, carrier runs, and previously
+            // changed keys on those carriers.
+            for carrier in &prev.carriers {
+                observe_coverage_entry(
+                    self.carrier_coverage.entry(carrier.clone()).or_default(),
+                    b_ms,
+                );
+                let (idx, _, samples) = self
+                    .carrier_runs
+                    .get_mut(carrier)
+                    .expect("carrier in identical run was active at pair_index");
+                *idx = current_index;
+                *samples += 1;
+                if let Some(keys) = self.changed_keys_by_carrier.get(carrier) {
+                    for key in keys {
+                        let (kidx, _, ksamples) = self
+                            .changed_key_runs
+                            .get_mut(key)
+                            .expect("changed key run exists");
+                        *kidx = current_index;
+                        *ksamples += 1;
+                    }
+                }
+            }
+            if let Some(note) = meta_note {
+                self.push_note(note);
+            }
+            for note in self_notes {
+                self.push_note(note);
+            }
+            return;
+        }
+
+        // Distinct projection: flush the ended previous run into
+        // `last_carrier_seen` / `last_surface_seen` before computing lapses.
+        self.flush_prev_to_last_seen();
+
+        let watched_next = watched_addresses(&snap.projection, self.ruleset);
+        let surfaces_next = surface_keys(&snap.projection);
+        let carriers_next = carrier_keys(&watched_next);
+        // Insert new watched addresses into `labels` BEFORE diffing so a path
+        // appearing for the first time (`None, None, value`) resolves its
+        // retrospective carrier run identically to the two-pass vocabulary.
+        for (surface, entity, entity_key, path) in watched_next {
+            self.labels.insert(
+                (surface.clone(), entity_key, path.clone()),
+                format_address(&surface, entity.as_deref(), &path),
+            );
+        }
+
+        // Surface/carrier lapse bridging.
+        type ReturningGroup = (Arc<RetainedSnap>, BTreeSet<String>, BTreeSet<CarrierKey>);
+        let mut returning: BTreeMap<usize, ReturningGroup> = BTreeMap::new();
+        for surface in &surfaces_next {
+            if let Some(prev_ret) = self.last_surface_seen.get(surface)
+                && prev_ret.index + 1 < current_index
+            {
+                returning
+                    .entry(prev_ret.index)
+                    .or_insert_with(|| (Arc::clone(prev_ret), BTreeSet::new(), BTreeSet::new()))
+                    .1
+                    .insert(surface.clone());
+            }
+        }
+        for carrier in &carriers_next {
+            if let Some(prev_ret) = self.last_carrier_seen.get(carrier)
+                && prev_ret.index + 1 < current_index
+            {
+                returning
+                    .entry(prev_ret.index)
+                    .or_insert_with(|| (Arc::clone(prev_ret), BTreeSet::new(), BTreeSet::new()))
+                    .2
+                    .insert(carrier.clone());
+            }
+        }
+        for (previous_index, (prev_ret, surfaces, carriers)) in returning {
+            let mut bridge_notes = Vec::new();
+            if let Some(note) = projection_meta_moved_note_values(
+                prev_ret.get_setting_meta.as_deref(),
+                snap.get_setting_meta.as_deref(),
+            ) {
+                bridge_notes.push(note);
+            }
+            let (bridged, surf_notes) =
+                diff_projections(&prev_ret.projection, &snap.projection, self.ruleset);
+            bridge_notes.extend(surf_notes);
+
+            for note in bridge_notes {
+                let relevant = surfaces
+                    .iter()
+                    .any(|surface| note.starts_with(&format!("{surface}:")))
+                    || carriers
+                        .iter()
+                        .any(|(surface, _)| note.starts_with(&format!("{surface}:")));
+                if relevant {
+                    self.push_note(note);
+                }
+            }
+            for change in bridged {
+                let by_surface =
+                    surfaces.contains(&change.surface) && change.path != "(object added)";
+                let by_carrier = change.entity_key.as_ref().is_some_and(|entity_key| {
+                    carriers.contains(&(change.surface.clone(), entity_key.clone()))
+                });
+                if !by_surface && !by_carrier {
+                    continue;
+                }
+                let key = group_key(&change);
+                let (held_start_ms, held_samples) =
+                    self.lookup_run(&key, previous_index, prev_ret.at_ms);
+                record_transition(
+                    &mut self.grouped,
+                    &change,
+                    prev_ret.at_ms,
+                    b_ms,
+                    held_start_ms,
+                    held_samples,
+                    current_index - previous_index - 1,
+                );
+            }
+        }
+
+        // Adjacent diff: prev -> snap.
+        let prev_snap = self.prev.as_ref().expect("prev exists");
+        let pair_index = prev_snap.index;
+        let a_ms = prev_snap.at_ms;
+        let meta_note = projection_meta_moved_note_values(
+            prev_snap.get_setting_meta.as_deref(),
+            snap.get_setting_meta.as_deref(),
+        );
+        let (changes, pair_notes) =
+            diff_projections(&prev_snap.projection, &snap.projection, self.ruleset);
+        if let Some(note) = meta_note {
+            self.push_note(note);
+        }
+        for note in pair_notes {
+            self.push_note(note);
+        }
+
+        let mut changed_now_keys: BTreeSet<AddressKey> = BTreeSet::new();
+        for change in changes {
+            let key = group_key(&change);
+            let (started_ms, samples) = self.lookup_run(&key, pair_index, a_ms);
+            record_transition(
+                &mut self.grouped,
+                &change,
+                a_ms,
+                b_ms,
+                started_ms,
+                samples,
+                0,
+            );
+            if self.labels.contains_key(&key) {
+                changed_now_keys.insert(key);
+            }
+        }
+
+        // Update carrier coverage, carrier runs, and per-changed-key runs.
+        for carrier in &carriers_next {
+            observe_coverage_entry(
+                self.carrier_coverage.entry(carrier.clone()).or_default(),
+                b_ms,
+            );
+            let carrier_continues = self
+                .carrier_runs
+                .get(carrier)
+                .is_some_and(|(idx, _, _)| idx + 1 == current_index);
+            if carrier_continues {
+                let (idx, _, samples) = self
+                    .carrier_runs
+                    .get_mut(carrier)
+                    .expect("carrier run exists");
+                *idx = current_index;
+                *samples += 1;
+            } else {
+                self.carrier_runs
+                    .insert(carrier.clone(), (current_index, b_ms, 1));
+            }
+            if let Some(keys) = self.changed_keys_by_carrier.get(carrier) {
+                for key in keys {
+                    if changed_now_keys.contains(key) {
+                        continue;
+                    }
+                    let key_continues = self
+                        .changed_key_runs
+                        .get(key)
+                        .is_some_and(|(idx, _, _)| idx + 1 == current_index);
+                    if key_continues {
+                        let (idx, _, samples) = self
+                            .changed_key_runs
+                            .get_mut(key)
+                            .expect("changed key run exists");
+                        *idx = current_index;
+                        *samples += 1;
+                    } else {
+                        self.changed_key_runs
+                            .insert(key.clone(), (current_index, b_ms, 1));
+                    }
+                }
+            }
+        }
+        // Reset/register runs for keys that transitioned at `current_index`
+        // (only if their carrier is present at `current_index`).
+        for key in changed_now_keys {
+            let Some(entity_key) = key.1.as_ref() else {
+                continue;
+            };
+            let carrier = (key.0.clone(), entity_key.clone());
+            if !carriers_next.contains(&carrier) {
+                continue;
+            }
+            if !self.changed_key_runs.contains_key(&key) {
+                self.changed_keys_by_carrier
+                    .entry(carrier)
+                    .or_default()
+                    .push(key.clone());
+            }
+            self.changed_key_runs.insert(key, (current_index, b_ms, 1));
+        }
+
+        self.prev = Some(PrevSnap {
+            index: current_index,
+            at_ms: b_ms,
+            projection: snap.projection,
+            get_setting_meta: snap.get_setting_meta,
+            surfaces: surfaces_next,
+            carriers: carriers_next,
+            self_notes_emitted: false,
+        });
+    }
+
+    pub fn finish(mut self) -> History {
+        let longest = self.intervals.iter().copied().max();
+        let median = crate::quiet::median_u64(&mut self.intervals);
+
+        let mut addresses = Vec::with_capacity(self.grouped.len());
+        for ((_, entity_key, _), transitions) in self.grouped {
+            if entity_key.is_some() {
+                addresses.push(address_history(transitions));
+            } else {
+                // Anonymous additions/removals have no shared identity. Combining
+                // them would label all of them with the last row's display name.
+                for transition in transitions {
+                    addresses.push(address_history(vec![transition]));
+                }
+            }
+        }
+        addresses.sort_by(|a, b| {
+            a.transitions
+                .len()
+                .cmp(&b.transitions.len())
+                .then_with(|| a.address.cmp(&b.address))
+        });
+
+        let moved_keys: BTreeSet<AddressKey> = addresses
+            .iter()
+            .flat_map(|a| a.transitions.iter())
+            .map(|t| (t.surface.clone(), t.entity_key.clone(), t.path.clone()))
+            .collect();
+
+        let mut unchanged: Vec<AddressCoverage> = self
+            .labels
+            .into_iter()
+            .filter(|(key, _)| !moved_keys.contains(key))
+            .filter_map(|(key, address)| {
+                let entity_key = key.1.as_ref()?;
+                let &(observed_snapshots, first_observed_ms, last_observed_ms, longest_interval) =
+                    self.carrier_coverage
+                        .get(&(key.0.clone(), entity_key.clone()))?;
+                (observed_snapshots > 0).then(|| AddressCoverage {
+                    address,
+                    entity_key: key.1,
+                    observed_snapshots,
+                    first_observed_ms,
+                    last_observed_ms,
+                    longest_observation_interval_ms: (observed_snapshots > 1)
+                        .then_some(longest_interval),
+                })
+            })
+            .collect();
+        unchanged.sort_by(|a, b| a.address.cmp(&b.address));
+        let (stable, baselines) = unchanged
+            .into_iter()
+            .partition(|address| address.observed_snapshots > 1);
+
+        History {
+            stable,
+            baselines,
+            snapshots: self.snapshots,
+            first_ms: self.first_ms,
+            last_ms: self.last_ms,
+            median_interval_ms: median,
+            longest_interval_ms: longest,
+            controller_version_observation_runs: self.version_runs,
+            addresses,
+            notes: self.notes,
         }
     }
 }
@@ -294,38 +794,18 @@ fn address_history(transitions: Vec<Transition>) -> AddressHistory {
     }
 }
 
-fn controller_version_observation_runs(
-    snapshots: &[(u64, Snapshot)],
-) -> Vec<ControllerVersionObservationRun> {
-    let mut runs: Vec<ControllerVersionObservationRun> = Vec::new();
-    for (at_ms, snapshot) in snapshots {
-        let recorded = snapshot.controller.version.as_deref();
-        if let Some(last) = runs.last_mut()
-            && last.recorded_version.as_deref() == recorded
-        {
-            last.snapshot_count += 1;
-            last.last_snapshot_ms = *at_ms;
-            continue;
-        }
-        runs.push(ControllerVersionObservationRun {
-            recorded_version: recorded.map(str::to_string),
-            snapshot_count: 1,
-            first_snapshot_ms: *at_ms,
-            last_snapshot_ms: *at_ms,
-        });
-    }
-    runs
-}
-
-/// Compute `config_projection` across `snapshots` in parallel using bounded
+/// Compute `ProjectedSnapshot` across `snapshots` in parallel using bounded
 /// scoped worker threads while preserving exact input order.
-fn project_all_parallel(snapshots: &[(u64, Snapshot)], ruleset: &Ruleset) -> Vec<Value> {
+fn project_all_parallel(
+    snapshots: &[(u64, Snapshot)],
+    ruleset: &Ruleset,
+) -> Vec<ProjectedSnapshot> {
     const MAX_PROJ_WORKERS: usize = 8;
     let total = snapshots.len();
     if total <= 1 {
         return snapshots
             .iter()
-            .map(|(_, s)| config_projection(&s.responses, ruleset))
+            .map(|(at_ms, s)| project_snapshot(*at_ms, s, ruleset))
             .collect();
     }
     let workers = std::thread::available_parallelism()
@@ -334,7 +814,7 @@ fn project_all_parallel(snapshots: &[(u64, Snapshot)], ruleset: &Ruleset) -> Vec
         .min(MAX_PROJ_WORKERS)
         .min(total);
     let next_idx = AtomicUsize::new(0);
-    let mut slots: Vec<Option<Value>> = (0..total).map(|_| None).collect();
+    let mut slots: Vec<Option<ProjectedSnapshot>> = (0..total).map(|_| None).collect();
 
     std::thread::scope(|scope| {
         let handles: Vec<_> = (0..workers)
@@ -343,10 +823,10 @@ fn project_all_parallel(snapshots: &[(u64, Snapshot)], ruleset: &Ruleset) -> Vec
                     let mut local = Vec::new();
                     loop {
                         let i = next_idx.fetch_add(1, AtomicOrdering::Relaxed);
-                        let Some((_, snap)) = snapshots.get(i) else {
+                        let Some((at_ms, snap)) = snapshots.get(i) else {
                             break;
                         };
-                        local.push((i, config_projection(&snap.responses, ruleset)));
+                        local.push((i, project_snapshot(*at_ms, snap, ruleset)));
                     }
                     local
                 })
@@ -370,348 +850,11 @@ fn project_all_parallel(snapshots: &[(u64, Snapshot)], ruleset: &Ruleset) -> Vec
 /// with its own clock; a snapshot without one cannot be placed on the axis and
 /// is the caller's problem to reject.
 pub fn build(snapshots: &[(u64, Snapshot)], ruleset: &Ruleset) -> History {
-    struct RunState {
-        rep_index: usize,
-        watched: Vec<WatchedAddress>,
-        surfaces: BTreeSet<String>,
-        carriers: BTreeSet<CarrierKey>,
-        comparable_ids: Vec<usize>,
-        self_notes_emitted: bool,
+    let mut acc = HistoryAccumulator::new(ruleset);
+    for projected in project_all_parallel(snapshots, ruleset) {
+        acc.push(projected);
     }
-
-    let mut intervals: Vec<u64> = snapshots
-        .windows(2)
-        .map(|w| w[1].0.saturating_sub(w[0].0))
-        .collect();
-    let longest = intervals.iter().copied().max();
-    let median = crate::quiet::median_u64(&mut intervals);
-
-    let mut grouped: BTreeMap<AddressKey, Vec<Transition>> = BTreeMap::new();
-    let mut notes: Vec<String> = Vec::new();
-
-    // 1. Project every snapshot in parallel across bounded std threads.
-    let projections = project_all_parallel(snapshots, ruleset);
-
-    // 2. Collapse consecutive identical projections into shared `RunState`s.
-    //    On real multi-month logs >98% of adjacent snapshots carry identical
-    //    config projections, so address enumeration, carrier/surface sets, and
-    //    `comparable_key_ids` run ~10-30x instead of thousands of times while
-    //    preserving exact chronological `labels` overwrite order.
-    let mut run_states: Vec<RunState> = Vec::new();
-    let mut snap_state_id: Vec<usize> = Vec::with_capacity(snapshots.len());
-    for (i, proj) in projections.iter().enumerate() {
-        let same_as_prev = i > 0 && projections[i - 1] == *proj;
-        if same_as_prev {
-            snap_state_id.push(run_states.len() - 1);
-        } else {
-            let watched = watched_addresses(proj, ruleset);
-            let surfaces = surface_keys(proj);
-            let carriers = carrier_keys(&watched);
-            snap_state_id.push(run_states.len());
-            run_states.push(RunState {
-                rep_index: i,
-                watched,
-                surfaces,
-                carriers,
-                comparable_ids: Vec::new(),
-                self_notes_emitted: false,
-            });
-        }
-    }
-
-    // 3. Discover the finite address vocabulary and intern keys to `0..num_keys`
-    //    so per-snapshot `runs` and `coverage` updates index flat `Vec`s in O(1)
-    //    with zero String cloning.
-    let mut labels: BTreeMap<AddressKey, String> = BTreeMap::new();
-    for state in &run_states {
-        for (surface, entity, entity_key, path) in &state.watched {
-            labels.insert(
-                (surface.clone(), entity_key.clone(), path.clone()),
-                format_address(surface, entity.as_deref(), path),
-            );
-        }
-    }
-    let all_keys: Vec<AddressKey> = labels.keys().cloned().collect();
-    let key_to_id: HashMap<AddressKey, usize> = all_keys
-        .iter()
-        .enumerate()
-        .map(|(id, k)| (k.clone(), id))
-        .collect();
-    let num_keys = all_keys.len();
-
-    for state in &mut run_states {
-        state.comparable_ids = comparable_key_ids(&all_keys, &state.carriers);
-    }
-
-    let mut coverage: Vec<(usize, u64, u64, u64)> = vec![(0, 0, 0, 0); num_keys];
-    let mut runs: Vec<Option<(usize, u64, usize)>> = vec![None; num_keys];
-    let mut last_carrier_seen: BTreeMap<CarrierKey, usize> = BTreeMap::new();
-    let mut last_surface_seen: BTreeMap<String, usize> = BTreeMap::new();
-
-    if let (Some((first_ms, _)), Some(first_state)) = (snapshots.first(), run_states.first()) {
-        observe_coverage_ids(&mut coverage, &first_state.comparable_ids, *first_ms);
-        for &id in &first_state.comparable_ids {
-            runs[id] = Some((0, *first_ms, 1));
-        }
-        for carrier in &first_state.carriers {
-            last_carrier_seen.insert(carrier.clone(), 0);
-        }
-        for surface in &first_state.surfaces {
-            last_surface_seen.insert(surface.clone(), 0);
-        }
-    }
-
-    for (pair_index, pair) in snapshots.windows(2).enumerate() {
-        let current_index = pair_index + 1;
-        let (a_ms, a) = &pair[0];
-        let (b_ms, b) = &pair[1];
-        let prev_state_id = snap_state_id[pair_index];
-        let curr_state_id = snap_state_id[current_index];
-
-        if prev_state_id == curr_state_id {
-            // Identical projection run: `changes` and `returning` are provably
-            // empty (`surfaces` and `carriers` matched at `pair_index`). Still
-            // check raw `get_setting.uniscope_projection` metadata and emit any
-            // self-diff surface notes (`duplicate row identities` / shape-defying)
-            // once per run.
-            if let Some(meta_note) = projection_meta_moved_note(a, b)
-                && !notes.contains(&meta_note)
-            {
-                notes.push(meta_note);
-            }
-            let state = &mut run_states[curr_state_id];
-            if !state.self_notes_emitted {
-                let rep_proj = &projections[state.rep_index];
-                let (self_changes, self_notes) = diff_projections(rep_proj, rep_proj, ruleset);
-                debug_assert!(self_changes.is_empty());
-                for note in self_notes {
-                    if !notes.contains(&note) {
-                        notes.push(note);
-                    }
-                }
-                state.self_notes_emitted = true;
-            }
-            for &id in &state.comparable_ids {
-                let (index, _, samples) = runs[id]
-                    .as_mut()
-                    .expect("comparable key in identical run was active at pair_index");
-                *index = current_index;
-                *samples += 1;
-            }
-            observe_coverage_ids(&mut coverage, &state.comparable_ids, *b_ms);
-
-            let is_run_end = current_index + 1 == snapshots.len()
-                || snap_state_id[current_index + 1] != curr_state_id;
-            if is_run_end {
-                for carrier in &state.carriers {
-                    last_carrier_seen.insert(carrier.clone(), current_index);
-                }
-                for surface in &state.surfaces {
-                    last_surface_seen.insert(surface.clone(), current_index);
-                }
-            }
-            continue;
-        }
-
-        let state = &run_states[curr_state_id];
-        let carriers_next = &state.carriers;
-        let surfaces_next = &state.surfaces;
-        let watched_next = &state.comparable_ids;
-
-        let mut returning: BTreeMap<usize, (BTreeSet<String>, BTreeSet<CarrierKey>)> =
-            BTreeMap::new();
-        for surface in surfaces_next {
-            if let Some(previous_index) = last_surface_seen.get(surface)
-                && previous_index + 1 < current_index
-            {
-                returning
-                    .entry(*previous_index)
-                    .or_default()
-                    .0
-                    .insert(surface.clone());
-            }
-        }
-        for carrier in carriers_next {
-            if let Some(previous_index) = last_carrier_seen.get(carrier)
-                && previous_index + 1 < current_index
-            {
-                returning
-                    .entry(*previous_index)
-                    .or_default()
-                    .1
-                    .insert(carrier.clone());
-            }
-        }
-        for (previous_index, (surfaces, carriers)) in returning {
-            let (bridged, bridge_notes) = diff_snapshots_with_projections(
-                &snapshots[previous_index].1,
-                &projections[previous_index],
-                b,
-                &projections[current_index],
-                ruleset,
-            );
-            for note in bridge_notes {
-                let relevant = surfaces
-                    .iter()
-                    .any(|surface| note.starts_with(&format!("{surface}:")))
-                    || carriers
-                        .iter()
-                        .any(|(surface, _)| note.starts_with(&format!("{surface}:")));
-                if relevant && !notes.contains(&note) {
-                    notes.push(note);
-                }
-            }
-            for change in bridged {
-                let by_surface =
-                    surfaces.contains(&change.surface) && change.path != "(object added)";
-                let by_carrier = change.entity_key.as_ref().is_some_and(|entity_key| {
-                    carriers.contains(&(change.surface.clone(), entity_key.clone()))
-                });
-                if !by_surface && !by_carrier {
-                    continue;
-                }
-                let key = group_key(&change);
-                let (held_start_ms, held_samples) = key_to_id
-                    .get(&key)
-                    .and_then(|&id| runs[id])
-                    .filter(|(index, _, _)| *index == previous_index)
-                    .map(|(_, start_ms, samples)| (start_ms, samples))
-                    .unwrap_or((snapshots[previous_index].0, 1));
-                record_transition(
-                    &mut grouped,
-                    &change,
-                    snapshots[previous_index].0,
-                    *b_ms,
-                    held_start_ms,
-                    held_samples,
-                    current_index - previous_index - 1,
-                );
-            }
-        }
-
-        let (changes, pair_notes) = diff_snapshots_with_projections(
-            a,
-            &projections[pair_index],
-            b,
-            &projections[current_index],
-            ruleset,
-        );
-        for note in pair_notes {
-            if !notes.contains(&note) {
-                notes.push(note);
-            }
-        }
-        let changed_now_ids: BTreeSet<usize> = changes
-            .iter()
-            .filter_map(|c| key_to_id.get(&group_key(c)).copied())
-            .collect();
-
-        for change in changes {
-            let key = group_key(&change);
-            let (started_ms, samples) = key_to_id
-                .get(&key)
-                .and_then(|&id| runs[id])
-                .filter(|(index, _, _)| *index == pair_index)
-                .map(|(_, start_ms, samples)| (start_ms, samples))
-                .unwrap_or((*a_ms, 1));
-            record_transition(&mut grouped, &change, *a_ms, *b_ms, started_ms, samples, 0);
-        }
-
-        for &id in watched_next {
-            let continues = !changed_now_ids.contains(&id)
-                && runs[id].is_some_and(|(index, _, _)| index + 1 == current_index);
-            if continues {
-                let (index, _, samples) = runs[id].as_mut().expect("run exists");
-                *index = current_index;
-                *samples += 1;
-            } else {
-                runs[id] = Some((current_index, *b_ms, 1));
-            }
-        }
-
-        observe_coverage_ids(&mut coverage, watched_next, *b_ms);
-
-        let is_run_end = current_index + 1 == snapshots.len()
-            || snap_state_id[current_index + 1] != curr_state_id;
-        if is_run_end {
-            for carrier in carriers_next {
-                last_carrier_seen.insert(carrier.clone(), current_index);
-            }
-            for surface in surfaces_next {
-                last_surface_seen.insert(surface.clone(), current_index);
-            }
-        }
-    }
-
-    let mut addresses = Vec::with_capacity(grouped.len());
-    for ((_, entity_key, _), transitions) in grouped {
-        if entity_key.is_some() {
-            addresses.push(address_history(transitions));
-        } else {
-            // Anonymous additions/removals have no shared identity. Combining
-            // them would label all of them with the last row's display name.
-            for transition in transitions {
-                addresses.push(address_history(vec![transition]));
-            }
-        }
-    }
-    addresses.sort_by(|a, b| {
-        a.transitions
-            .len()
-            .cmp(&b.transitions.len())
-            .then_with(|| a.address.cmp(&b.address))
-    });
-
-    let moved_ids: BTreeSet<usize> = addresses
-        .iter()
-        .flat_map(|a| a.transitions.iter())
-        .filter_map(|t| {
-            key_to_id
-                .get(&(t.surface.clone(), t.entity_key.clone(), t.path.clone()))
-                .copied()
-        })
-        .collect();
-    let mut unchanged: Vec<AddressCoverage> = coverage
-        .into_iter()
-        .enumerate()
-        .filter(|(id, (observed_snapshots, _, _, _))| {
-            *observed_snapshots > 0 && !moved_ids.contains(id)
-        })
-        .map(
-            |(id, (observed_snapshots, first_observed_ms, last_observed_ms, longest_interval))| {
-                let key = &all_keys[id];
-                let address = labels
-                    .get(key)
-                    .expect("every comparable key came from a watched address");
-                AddressCoverage {
-                    address: address.clone(),
-                    entity_key: key.1.clone(),
-                    observed_snapshots,
-                    first_observed_ms,
-                    last_observed_ms,
-                    longest_observation_interval_ms: (observed_snapshots > 1)
-                        .then_some(longest_interval),
-                }
-            },
-        )
-        .collect();
-    unchanged.sort_by(|a, b| a.address.cmp(&b.address));
-    let (stable, baselines) = unchanged
-        .into_iter()
-        .partition(|address| address.observed_snapshots > 1);
-
-    History {
-        stable,
-        baselines,
-        snapshots: snapshots.len(),
-        first_ms: snapshots.first().map(|(t, _)| *t),
-        last_ms: snapshots.last().map(|(t, _)| *t),
-        median_interval_ms: median,
-        longest_interval_ms: longest,
-        controller_version_observation_runs: controller_version_observation_runs(snapshots),
-        addresses,
-        notes,
-    }
+    acc.finish()
 }
 
 /// Glob match over a rendered address, `*` only.

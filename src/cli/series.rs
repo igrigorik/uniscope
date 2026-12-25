@@ -68,6 +68,7 @@ pub(crate) fn run(args: SeriesArgs, global: GlobalArgs) -> ExitCode {
     }
     let Some(spec) = uniscope::series::all_specs()
         .iter()
+        .copied()
         .find(|s| s.name == args.metric)
     else {
         // Refuse an unknown metric by NAME rather than returning an empty
@@ -107,61 +108,96 @@ pub(crate) fn run(args: SeriesArgs, global: GlobalArgs) -> ExitCode {
         Ok(ctx) => ctx,
         Err(code) => return code,
     };
-    let corpus = match SnapshotCorpus::load(&data_dir, &site, !args.json) {
-        Ok(c) => c,
+    let need_labels = args.subject.is_none();
+    let target_subject = args.subject.as_deref();
+    let progress = super::Progress::new("loading snapshots", !args.json);
+
+    let mut acc = uniscope::series::SeriesAccumulator::new(spec);
+    let mut anchor: Option<(u64, uniscope::log::SnapshotRef)> = None;
+    let mut clockless_snapshots = 0usize;
+    let mut newest_for_labels: Option<uniscope::log::Snapshot> = None;
+
+    // A series is built from the WHOLE log: every sighting is needed to decide
+    // whether a vendor bucket settled. Each worker parses ONLY `spec.surface`,
+    // extracts compact readings, and drops the snapshot immediately (retaining
+    // only the single newest snapshot when `--subject` is omitted so display
+    // labels can still be joined).
+    let summary = match SnapshotCorpus::stream_mapped_since_with_progress(
+        &data_dir,
+        &site,
+        None,
+        need_labels,
+        &|name| name == spec.surface,
+        &progress,
+        &|reference, snapshot, is_newest| {
+            let input = uniscope::series::SeriesInput::of(&reference, &snapshot);
+            let rows = uniscope::series::extract_metric_rows_filtered(&input, spec, |id| {
+                target_subject.is_none_or(|want| id == want)
+            });
+            let collected_at_ms = snapshot.collected_at_ms;
+            let label_snap = (is_newest && need_labels).then_some(snapshot);
+            (reference, collected_at_ms, rows, label_snap)
+        },
+        |batch| {
+            for (reference, collected_at_ms, rows, label_snap) in batch {
+                match collected_at_ms {
+                    Some(ms) => {
+                        let beats = anchor.as_ref().is_none_or(|(best_ms, best_ref)| {
+                            (ms, &reference.integrity_hash) > (*best_ms, &best_ref.integrity_hash)
+                        });
+                        if beats {
+                            anchor = Some((ms, reference));
+                        }
+                    }
+                    None => clockless_snapshots += 1,
+                }
+                if let Some(snap) = label_snap {
+                    newest_for_labels = Some(snap);
+                }
+                acc.push_extracted(rows);
+            }
+        },
+    ) {
+        Ok(s) => {
+            progress.finish();
+            s
+        }
         Err(e) => {
+            progress.finish();
             diag!("uniscope: {e}");
             return ExitCode::from(2);
         }
     };
-    for anomaly in &corpus.anomalies {
+    for anomaly in &summary.anomalies {
         diag!(
             "note: {} — {}",
             uniscope::quiet::sanitize_terminal(&anomaly.path.display().to_string()),
             anomaly.reason
         );
     }
-    if corpus.total_snapshots() == 0 {
+    let total_snapshots =
+        summary.total_loaded + summary.unreadable.len() + summary.excluded_before_since;
+    if total_snapshots == 0 {
         diag!(
             "uniscope: no snapshots for site {site:?} under {} — run `collect --snapshot` first",
             data_dir.display()
         );
         return ExitCode::from(2);
     }
-    if let Some((_, error)) = corpus.unreadable.first() {
+    if let Some((_, error)) = summary.unreadable.first() {
         diag!("uniscope: {error}");
         return ExitCode::from(2);
     }
-    // A series is built from the WHOLE log: every sighting is needed to decide
-    // whether a vendor bucket settled. The builder orders sightings by body
-    // clock and refuses ties it cannot resolve; filename order is not time.
-    let (refs, loaded): (Vec<_>, Vec<_>) = corpus.loaded.into_iter().unzip();
 
     let selection = match since_ms {
         None => None,
         Some(duration_ms) => {
-            let Some((anchor_ref, anchor)) = refs
-                .iter()
-                .zip(loaded.iter())
-                .filter(|(_, snapshot)| snapshot.collected_at_ms.is_some())
-                .max_by(|(a_ref, a), (b_ref, b)| {
-                    a.collected_at_ms
-                        .cmp(&b.collected_at_ms)
-                        .then_with(|| a_ref.integrity_hash.cmp(&b_ref.integrity_hash))
-                })
-            else {
+            let Some((anchor_ms, ref anchor_ref)) = anchor else {
                 diag!(
                     "uniscope: --since cannot be anchored because no snapshot carries a body clock"
                 );
                 return ExitCode::from(2);
             };
-            let anchor_ms = anchor
-                .collected_at_ms
-                .expect("the anchor search requires a body clock");
-            let clockless_snapshots = loaded
-                .iter()
-                .filter(|snapshot| snapshot.collected_at_ms.is_none())
-                .count();
             Some(uniscope::series::SeriesSelection::trailing(
                 duration_ms,
                 anchor_ms,
@@ -171,13 +207,7 @@ pub(crate) fn run(args: SeriesArgs, global: GlobalArgs) -> ExitCode {
         }
     };
 
-    let inputs: Vec<uniscope::series::SeriesInput> = refs
-        .iter()
-        .zip(loaded.iter())
-        .map(|(r, s)| uniscope::series::SeriesInput::of(r, s))
-        .collect();
-    let index = uniscope::series::SeriesIndex::new(&inputs, spec);
-    let subjects: Vec<String> = index.subjects().into_iter().map(str::to_string).collect();
+    let subjects: Vec<String> = acc.subjects().into_iter().map(str::to_string).collect();
     let Some(subject) = args.subject else {
         if subjects.is_empty() {
             diag!(
@@ -188,7 +218,10 @@ pub(crate) fn run(args: SeriesArgs, global: GlobalArgs) -> ExitCode {
             );
             return ExitCode::from(2);
         }
-        let names = subject_labels(&loaded);
+        let names = newest_for_labels
+            .as_ref()
+            .map(|snap| subject_labels(std::slice::from_ref(snap)))
+            .unwrap_or_default();
 
         struct SubjectStatsRow {
             subject: String,
@@ -201,7 +234,7 @@ pub(crate) fn run(args: SeriesArgs, global: GlobalArgs) -> ExitCode {
 
         let mut rows = Vec::new();
         for s in &subjects {
-            let ser = index.build_selected(s, selection.clone());
+            let ser = acc.build_selected(s, selection.clone());
             let unorderable = ser.unorderable_point_labels;
             if selection.is_some() && ser.points.is_empty() && unorderable == 0 {
                 continue;
@@ -469,11 +502,7 @@ pub(crate) fn run(args: SeriesArgs, global: GlobalArgs) -> ExitCode {
         return ExitCode::from(2);
     }
 
-    let series = Some(index.build_selected(&subject, selection));
-    let Some(series) = series else {
-        diag!("uniscope: unknown metric {:?}", args.metric);
-        return ExitCode::from(2);
-    };
+    let series = acc.build_selected(&subject, selection);
     if series.points.is_empty()
         && let Some(selection) = &series.selection
     {

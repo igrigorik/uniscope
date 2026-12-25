@@ -870,9 +870,7 @@ impl SnapshotStore {
         Ok((out, listing.anomalies))
     }
 
-    /// Load one snapshot: decompress, verify the integrity hash against the
-    /// exact bytes, gate on schema (I8), parse.
-    pub fn load(&self, snapshot: &SnapshotRef) -> Result<Snapshot, StoreError> {
+    fn read_verified_bytes(&self, snapshot: &SnapshotRef) -> Result<Vec<u8>, StoreError> {
         let compressed = fs::read(&snapshot.path).map_err(|e| StoreError::Io(e.to_string()))?;
         let bytes = decompress_bounded(&compressed, MAX_SNAPSHOT_DECOMPRESSED_BYTES)?;
         let actual = hex(&Sha256::digest(&bytes))[..12].to_string();
@@ -883,18 +881,25 @@ impl SnapshotStore {
                 actual,
             });
         }
+        Ok(bytes)
+    }
+
+    fn finish_load(
+        bytes: &[u8],
+        parsed: Result<Snapshot, serde_json::Error>,
+    ) -> Result<Snapshot, StoreError> {
         // Single-pass parse on the happy path: check schema before returning,
         // and only run `SchemaProbe` on parse failure so a future artifact
         // whose renamed/missing fields fail to deserialize still reports
         // `SchemaFromTheFuture` instead of `Parse` (I8).
-        match serde_json::from_slice::<Snapshot>(&bytes) {
-            Ok(parsed) if parsed.schema > SCHEMA => Err(StoreError::SchemaFromTheFuture {
-                found: parsed.schema,
+        match parsed {
+            Ok(snap) if snap.schema > SCHEMA => Err(StoreError::SchemaFromTheFuture {
+                found: snap.schema,
                 supported: SCHEMA,
             }),
-            Ok(parsed) => Ok(parsed),
+            Ok(snap) => Ok(snap),
             Err(parse_err) => {
-                if let Ok(probe) = serde_json::from_slice::<SchemaProbe>(&bytes)
+                if let Ok(probe) = serde_json::from_slice::<SchemaProbe>(bytes)
                     && probe.schema > SCHEMA
                 {
                     return Err(StoreError::SchemaFromTheFuture {
@@ -905,6 +910,206 @@ impl SnapshotStore {
                 Err(StoreError::Parse(parse_err.to_string()))
             }
         }
+    }
+
+    /// Load one snapshot: decompress, verify the integrity hash against the
+    /// exact bytes, gate on schema (I8), parse.
+    pub fn load(&self, snapshot: &SnapshotRef) -> Result<Snapshot, StoreError> {
+        let bytes = self.read_verified_bytes(snapshot)?;
+        Self::finish_load(&bytes, serde_json::from_slice::<Snapshot>(&bytes))
+    }
+
+    /// Load one snapshot while skipping `responses` entries that fail
+    /// `keep_response`, avoiding `serde_json::Value` tree allocation for
+    /// unneeded surfaces (e.g. `stat_rogueap` during longitudinal `check`, or
+    /// telemetry surfaces during `history`).
+    ///
+    /// Integrity verification (SHA-256 over the full decompressed bytes) and
+    /// schema gating (I8) are identical to [`Self::load`]. The returned
+    /// `Snapshot` intentionally carries ONLY the kept response surfaces and
+    /// must not be handed to callers expecting unkept surfaces.
+    pub fn load_filtered<F>(
+        &self,
+        snapshot: &SnapshotRef,
+        keep_response: F,
+    ) -> Result<Snapshot, StoreError>
+    where
+        F: Fn(&str) -> bool,
+    {
+        let bytes = self.read_verified_bytes(snapshot)?;
+        let mut de = serde_json::Deserializer::from_slice(&bytes);
+        let parsed = serde::de::DeserializeSeed::deserialize(
+            FilteredSnapshotSeed {
+                keep: &keep_response,
+            },
+            &mut de,
+        )
+        .and_then(|snap| de.end().map(|()| snap));
+        Self::finish_load(&bytes, parsed)
+    }
+}
+
+struct FilteredSnapshotSeed<'a, F> {
+    keep: &'a F,
+}
+
+impl<'de, F: Fn(&str) -> bool> serde::de::DeserializeSeed<'de> for FilteredSnapshotSeed<'_, F> {
+    type Value = Snapshot;
+
+    fn deserialize<D: serde::Deserializer<'de>>(
+        self,
+        deserializer: D,
+    ) -> Result<Self::Value, D::Error> {
+        struct SnapshotVisitor<'a, F> {
+            keep: &'a F,
+        }
+
+        impl<'de, F: Fn(&str) -> bool> serde::de::Visitor<'de> for SnapshotVisitor<'_, F> {
+            type Value = Snapshot;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("a Snapshot JSON object")
+            }
+
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                mut map: A,
+            ) -> Result<Self::Value, A::Error> {
+                use serde::de::Error as _;
+                let mut schema = None;
+                let mut collector = None;
+                let mut controller = None;
+                let mut collected_at_ms: Option<Option<u64>> = None;
+                let mut duration_ms = None;
+                let mut drift_hash = None;
+                let mut drift_basis = None;
+                let mut fetches = None;
+                let mut responses = None;
+
+                while let Some(key) = map.next_key::<std::borrow::Cow<'de, str>>()? {
+                    match key.as_ref() {
+                        "schema" => {
+                            if schema.is_some() {
+                                return Err(A::Error::duplicate_field("schema"));
+                            }
+                            schema = Some(map.next_value()?);
+                        }
+                        "collector" => {
+                            if collector.is_some() {
+                                return Err(A::Error::duplicate_field("collector"));
+                            }
+                            collector = Some(map.next_value()?);
+                        }
+                        "controller" => {
+                            if controller.is_some() {
+                                return Err(A::Error::duplicate_field("controller"));
+                            }
+                            controller = Some(map.next_value()?);
+                        }
+                        "collected_at_ms" => {
+                            if collected_at_ms.is_some() {
+                                return Err(A::Error::duplicate_field("collected_at_ms"));
+                            }
+                            collected_at_ms = Some(map.next_value()?);
+                        }
+                        "duration_ms" => {
+                            if duration_ms.is_some() {
+                                return Err(A::Error::duplicate_field("duration_ms"));
+                            }
+                            duration_ms = Some(map.next_value()?);
+                        }
+                        "drift_hash" => {
+                            if drift_hash.is_some() {
+                                return Err(A::Error::duplicate_field("drift_hash"));
+                            }
+                            drift_hash = Some(map.next_value()?);
+                        }
+                        "drift_basis" => {
+                            if drift_basis.is_some() {
+                                return Err(A::Error::duplicate_field("drift_basis"));
+                            }
+                            drift_basis = Some(map.next_value()?);
+                        }
+                        "fetches" => {
+                            if fetches.is_some() {
+                                return Err(A::Error::duplicate_field("fetches"));
+                            }
+                            fetches = Some(map.next_value()?);
+                        }
+                        "responses" => {
+                            if responses.is_some() {
+                                return Err(A::Error::duplicate_field("responses"));
+                            }
+                            responses = Some(
+                                map.next_value_seed(FilteredResponsesSeed { keep: self.keep })?,
+                            );
+                        }
+                        _ => {
+                            let _ = map.next_value::<serde::de::IgnoredAny>()?;
+                        }
+                    }
+                }
+
+                Ok(Snapshot {
+                    schema: schema.ok_or_else(|| A::Error::missing_field("schema"))?,
+                    collector: collector.ok_or_else(|| A::Error::missing_field("collector"))?,
+                    controller: controller.ok_or_else(|| A::Error::missing_field("controller"))?,
+                    collected_at_ms: collected_at_ms.unwrap_or(None),
+                    duration_ms: duration_ms
+                        .ok_or_else(|| A::Error::missing_field("duration_ms"))?,
+                    drift_hash: drift_hash.ok_or_else(|| A::Error::missing_field("drift_hash"))?,
+                    drift_basis: drift_basis
+                        .ok_or_else(|| A::Error::missing_field("drift_basis"))?,
+                    fetches: fetches.ok_or_else(|| A::Error::missing_field("fetches"))?,
+                    responses: responses.ok_or_else(|| A::Error::missing_field("responses"))?,
+                })
+            }
+        }
+
+        deserializer.deserialize_map(SnapshotVisitor { keep: self.keep })
+    }
+}
+
+struct FilteredResponsesSeed<'a, F> {
+    keep: &'a F,
+}
+
+impl<'de, F: Fn(&str) -> bool> serde::de::DeserializeSeed<'de> for FilteredResponsesSeed<'_, F> {
+    type Value = Map<String, Value>;
+
+    fn deserialize<D: serde::Deserializer<'de>>(
+        self,
+        deserializer: D,
+    ) -> Result<Self::Value, D::Error> {
+        struct ResponsesVisitor<'a, F> {
+            keep: &'a F,
+        }
+
+        impl<'de, F: Fn(&str) -> bool> serde::de::Visitor<'de> for ResponsesVisitor<'_, F> {
+            type Value = Map<String, Value>;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("a Snapshot responses map")
+            }
+
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                mut map: A,
+            ) -> Result<Self::Value, A::Error> {
+                let mut out = Map::new();
+                while let Some(key) = map.next_key::<std::borrow::Cow<'de, str>>()? {
+                    if (self.keep)(key.as_ref()) {
+                        let val: Value = map.next_value()?;
+                        out.insert(key.into_owned(), val);
+                    } else {
+                        let _ = map.next_value::<serde::de::IgnoredAny>()?;
+                    }
+                }
+                Ok(out)
+            }
+        }
+
+        deserializer.deserialize_map(ResponsesVisitor { keep: self.keep })
     }
 }
 

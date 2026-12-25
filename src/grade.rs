@@ -147,6 +147,18 @@ pub fn quantile(sorted: &[f64], p: f64) -> Option<f64> {
 /// `now_ms` is the LOG's clock — the newest snapshot's `collected_at_ms` — never
 /// the wall clock, so the same log grades the same way on any day.
 pub fn grade_one(p: &Prediction, history: &[SeriesInput], now_ms: u64) -> Graded {
+    grade_one_with(p, now_ms, |subject, metric| {
+        crate::series::build_named_from(history, subject, metric)
+    })
+}
+
+/// Settle one prediction using a caller-supplied series lookup (e.g. a
+/// streaming [`crate::series::SeriesAccumulator`]) without retaining snapshots.
+pub fn grade_one_with(
+    p: &Prediction,
+    now_ms: u64,
+    build_series: impl FnOnce(&str, &str) -> Option<Series>,
+) -> Graded {
     let default_claim_verification = if p.covers.is_empty() {
         ClaimVerification::NotApplicable
     } else {
@@ -228,7 +240,7 @@ pub fn grade_one(p: &Prediction, history: &[SeriesInput], now_ms: u64) -> Graded
         );
     }
 
-    let Some(series) = crate::series::build_named_from(history, &e.subject, &e.metric) else {
+    let Some(series) = build_series(&e.subject, &e.metric) else {
         return base(
             Verdict::Indeterminate,
             format!(

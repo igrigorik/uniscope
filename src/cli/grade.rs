@@ -69,14 +69,104 @@ pub(crate) fn run(args: GradeArgs, global: GlobalArgs) -> ExitCode {
         return ExitCode::SUCCESS;
     }
 
-    let corpus = match SnapshotCorpus::load(&data_dir, &site, !args.json) {
-        Ok(c) => c,
+    let mut needed_subjects: std::collections::BTreeMap<
+        &'static str,
+        (
+            &'static uniscope::series::MetricSpec,
+            std::collections::BTreeSet<String>,
+        ),
+    > = std::collections::BTreeMap::new();
+    for p in &predictions {
+        if let Some(e) = &p.expects
+            && let Some(spec) = uniscope::series::spec_for(&e.metric)
+        {
+            needed_subjects
+                .entry(spec.name)
+                .or_insert_with(|| (spec, std::collections::BTreeSet::new()))
+                .1
+                .insert(e.subject.clone());
+        }
+    }
+    let need_history = predictions.iter().any(|p| !p.covers.is_empty());
+    let needed_specs: Vec<(
+        &'static uniscope::series::MetricSpec,
+        std::collections::BTreeSet<String>,
+    )> = needed_subjects.into_values().collect();
+    let needed_surfaces: std::collections::BTreeSet<&'static str> =
+        needed_specs.iter().map(|(spec, _)| spec.surface).collect();
+
+    let mut series_accs: std::collections::BTreeMap<
+        &'static str,
+        uniscope::series::SeriesAccumulator<'static>,
+    > = needed_specs
+        .iter()
+        .map(|(spec, _)| (spec.name, uniscope::series::SeriesAccumulator::new(spec)))
+        .collect();
+    let mut history_acc =
+        need_history.then(|| uniscope::history::HistoryAccumulator::new(&ruleset));
+    let mut now_ms: Option<u64> = None;
+    let mut clocked_snapshots = 0usize;
+
+    let progress = super::Progress::new("loading snapshots", !args.json);
+    let summary = match SnapshotCorpus::stream_mapped_since_with_progress(
+        &data_dir,
+        &site,
+        None,
+        false,
+        &|name| {
+            needed_surfaces.contains(name) || (need_history && ruleset.classify.contains_key(name))
+        },
+        &progress,
+        &|reference, snapshot, _is_newest| {
+            let input = uniscope::series::SeriesInput::of(&reference, &snapshot);
+            let extracted: Vec<(&'static str, uniscope::series::SnapshotMetricRows)> = needed_specs
+                .iter()
+                .map(|(spec, subjects)| {
+                    (
+                        spec.name,
+                        uniscope::series::extract_metric_rows_filtered(&input, spec, |id| {
+                            subjects.contains(id)
+                        }),
+                    )
+                })
+                .collect();
+            let projected = if need_history {
+                snapshot
+                    .collected_at_ms
+                    .map(|at_ms| uniscope::history::project_snapshot(at_ms, &snapshot, &ruleset))
+            } else {
+                None
+            };
+            (snapshot.collected_at_ms, extracted, projected)
+        },
+        |batch| {
+            for (collected_at_ms, extracted, projected) in batch {
+                if let Some(ms) = collected_at_ms {
+                    now_ms = Some(now_ms.map_or(ms, |prev| prev.max(ms)));
+                    clocked_snapshots += 1;
+                }
+                for (metric_name, rows) in extracted {
+                    if let Some(acc) = series_accs.get_mut(metric_name) {
+                        acc.push_extracted(rows);
+                    }
+                }
+                if let (Some(h_acc), Some(proj)) = (history_acc.as_mut(), projected) {
+                    h_acc.push(proj);
+                }
+            }
+        },
+    ) {
+        Ok(s) => {
+            progress.finish();
+            s
+        }
         Err(e) => {
+            progress.finish();
             diag!("uniscope: {e}");
             return ExitCode::from(2);
         }
     };
-    let unreadable: Vec<String> = corpus
+    let unreadable: Vec<String> = summary
         .unreadable
         .iter()
         .map(|(r, e)| format!("{}: {e}", r.stamp))
@@ -84,38 +174,27 @@ pub(crate) fn run(args: GradeArgs, global: GlobalArgs) -> ExitCode {
     // The LOG's clock decides what is due, never the wall clock — so the same
     // log grades the same way on any day. Take the greatest readable body clock
     // across the sorted corpus rather than relying on filename order.
-    let Some(now_ms) = corpus
-        .loaded
-        .iter()
-        .filter_map(|(_, s)| s.collected_at_ms)
-        .max()
-    else {
+    let Some(now_ms) = now_ms else {
         diag!("uniscope: no snapshot in this log carries a clock, so nothing can be judged due");
         return ExitCode::from(2);
     };
 
-    let mut all: Vec<uniscope::grade::Graded> = {
-        let history: Vec<uniscope::series::SeriesInput> = corpus
-            .loaded
-            .iter()
-            .map(|(r, s)| uniscope::series::SeriesInput::of(r, s))
-            .collect();
-        predictions
-            .iter()
-            .map(|p| uniscope::grade::grade_one(p, &history, now_ms))
-            .collect()
-    };
-    if predictions.iter().any(|p| !p.covers.is_empty()) {
-        let clocked: Vec<(u64, uniscope::log::Snapshot)> = corpus
-            .loaded
-            .into_iter()
-            .filter_map(|(_, s)| s.collected_at_ms.map(|t| (t, s)))
-            .collect();
-        if clocked.len() >= 2 {
-            let hist = uniscope::history::build(&clocked, &ruleset);
-            uniscope::grade::verify_claims(&mut all, Some(&hist), clocked.len());
+    let mut all: Vec<uniscope::grade::Graded> = predictions
+        .iter()
+        .map(|p| {
+            uniscope::grade::grade_one_with(p, now_ms, |subject, metric| {
+                uniscope::series::spec_for(metric)
+                    .and_then(|s| series_accs.get(s.name))
+                    .map(|acc| acc.build(subject))
+            })
+        })
+        .collect();
+    if let Some(h_acc) = history_acc {
+        if clocked_snapshots >= 2 {
+            let hist = h_acc.finish();
+            uniscope::grade::verify_claims(&mut all, Some(&hist), clocked_snapshots);
         } else {
-            uniscope::grade::verify_claims(&mut all, None, clocked.len());
+            uniscope::grade::verify_claims(&mut all, None, clocked_snapshots);
         }
     }
     let lifetime = uniscope::grade::Tally::of(&all);

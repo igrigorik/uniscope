@@ -993,67 +993,252 @@ fn lookup_device_path<'a>(row: &'a Value, path: &str) -> Option<&'a Value> {
     Some(cur)
 }
 
-/// Narrow a `diff` window to the tightest observed transition bracket for one
-/// `stat_device` change so `diff --since <horizon> --with-metrics` can compare
-/// settled before/after metrics without leaking spanning buckets.
-fn effective_change_window(
-    ac: &AttributedChange,
-    mac: &str,
-    history: &[crate::series::SeriesInput],
+/// Compact per-snapshot extract for [`CorrelationAccumulator`], produced inside
+/// streaming worker threads so full `Snapshot` JSON trees drop immediately.
+pub struct CorrelationSnapshotExtract {
+    collected_at_ms: Option<u64>,
+    retry: crate::series::SnapshotMetricRows,
+    cpu: crate::series::SnapshotMetricRows,
+    uplink: crate::series::SnapshotMetricRows,
+    window_obs: Vec<(usize, Option<Value>)>,
+}
+
+/// Read-only extraction plan shared across worker threads for `diff --with-metrics`.
+pub struct CorrelationPlan<'a> {
+    changes: &'a [AttributedChange],
     window: Window,
-) -> Window {
-    if let Corroboration::EventFound { occurred_at_ms, .. } = ac.corroboration
-        && occurred_at_ms.saturating_add(CLOCK_SKEW_TOLERANCE_MS) >= window.start_ms
-        && occurred_at_ms <= window.end_ms.saturating_add(CLOCK_SKEW_TOLERANCE_MS)
-    {
-        return Window {
-            start_ms: occurred_at_ms,
-            end_ms: occurred_at_ms,
-        };
-    }
+    target_macs: std::collections::BTreeSet<String>,
+}
 
-    let mut obs: Vec<(u64, Option<&Value>)> = Vec::new();
-    for input in history {
-        let Some(t) = input.collected_at_ms else {
-            continue;
-        };
-        if t < window.start_ms || t > window.end_ms {
-            continue;
-        }
-        let Some(rows) = input
-            .responses
-            .get("stat_device")
-            .and_then(|v| v.get("data"))
-            .and_then(Value::as_array)
-        else {
-            continue;
-        };
-        let Some(row) = rows
+impl<'a> CorrelationPlan<'a> {
+    pub fn new(changes: &'a [AttributedChange], window: Window) -> Self {
+        let target_macs: std::collections::BTreeSet<String> = changes
             .iter()
-            .find(|r| r.get("mac").and_then(Value::as_str) == Some(mac))
-        else {
-            continue;
-        };
-        obs.push((t, lookup_device_path(row, &ac.change.path)));
+            .filter(|ac| ac.change.surface == "stat_device")
+            .filter_map(|ac| ac.change.entity_key.clone())
+            .collect();
+        CorrelationPlan {
+            changes,
+            window,
+            target_macs,
+        }
     }
-    obs.sort_by_key(|(t, _)| *t);
 
-    let last_from = obs
-        .iter()
-        .rev()
-        .find(|(_, v)| *v == ac.change.from.as_ref())
-        .map(|(t, _)| *t);
-    let first_to = last_from.and_then(|lf| {
-        obs.iter()
-            .find(|(t, v)| *t > lf && *v == ac.change.to.as_ref())
-            .map(|(t, _)| *t)
-    });
-    match (last_from, first_to) {
-        (Some(s), Some(e)) if s < e => Window {
-            start_ms: s,
-            end_ms: e,
-        },
-        _ => window,
+    pub fn has_targets(&self) -> bool {
+        !self.target_macs.is_empty()
+    }
+
+    /// Response surfaces needed by `--with-metrics` correlation.
+    pub fn needed_surface(name: &str) -> bool {
+        matches!(name, "report_hourly_ap" | "stat_device")
+    }
+
+    pub fn extract_snapshot(
+        &self,
+        input: &crate::series::SeriesInput<'_>,
+    ) -> CorrelationSnapshotExtract {
+        let retry =
+            crate::series::extract_metric_rows_filtered(input, &crate::series::RETRY_SPEC, |id| {
+                self.target_macs.contains(id)
+            });
+        let cpu =
+            crate::series::extract_metric_rows_filtered(input, &crate::series::CPU_SPEC, |id| {
+                self.target_macs.contains(id)
+            });
+        let uplink = crate::series::extract_metric_rows_filtered(
+            input,
+            &crate::series::UPLINK_SPEED_SPEC,
+            |id| self.target_macs.contains(id),
+        );
+
+        let mut window_obs = Vec::new();
+        if let Some(t) = input.collected_at_ms
+            && t >= self.window.start_ms
+            && t <= self.window.end_ms
+            && let Some(rows) = input
+                .responses
+                .get("stat_device")
+                .and_then(|v| v.get("data"))
+                .and_then(Value::as_array)
+        {
+            for (idx, ac) in self.changes.iter().enumerate() {
+                if ac.change.surface != "stat_device" {
+                    continue;
+                }
+                let Some(mac) = ac.change.entity_key.as_deref() else {
+                    continue;
+                };
+                if let Corroboration::EventFound { occurred_at_ms, .. } = ac.corroboration
+                    && occurred_at_ms.saturating_add(CLOCK_SKEW_TOLERANCE_MS)
+                        >= self.window.start_ms
+                    && occurred_at_ms <= self.window.end_ms.saturating_add(CLOCK_SKEW_TOLERANCE_MS)
+                {
+                    continue;
+                }
+                if let Some(row) = rows
+                    .iter()
+                    .find(|r| r.get("mac").and_then(Value::as_str) == Some(mac))
+                {
+                    window_obs.push((idx, lookup_device_path(row, &ac.change.path).cloned()));
+                }
+            }
+        }
+
+        CorrelationSnapshotExtract {
+            collected_at_ms: input.collected_at_ms,
+            retry,
+            cpu,
+            uplink,
+            window_obs,
+        }
+    }
+}
+
+/// Streaming accumulator for `diff --with-metrics` before/after series
+/// correlation (`ap.tx_retry_pct`, `device.cpu_pct`, `device.uplink_speed_mbps`).
+pub struct CorrelationAccumulator<'a> {
+    changes: &'a [AttributedChange],
+    window: Window,
+    retry: crate::series::SeriesAccumulator<'static>,
+    cpu: crate::series::SeriesAccumulator<'static>,
+    uplink: crate::series::SeriesAccumulator<'static>,
+    window_obs: std::collections::BTreeMap<usize, Vec<(u64, Option<Value>)>>,
+}
+
+impl<'a> CorrelationAccumulator<'a> {
+    pub fn new(plan: &CorrelationPlan<'a>) -> Self {
+        CorrelationAccumulator {
+            changes: plan.changes,
+            window: plan.window,
+            retry: crate::series::SeriesAccumulator::new(&crate::series::RETRY_SPEC),
+            cpu: crate::series::SeriesAccumulator::new(&crate::series::CPU_SPEC),
+            uplink: crate::series::SeriesAccumulator::new(&crate::series::UPLINK_SPEED_SPEC),
+            window_obs: std::collections::BTreeMap::new(),
+        }
+    }
+
+    pub fn push(&mut self, extract: CorrelationSnapshotExtract) {
+        self.retry.push_extracted(extract.retry);
+        self.cpu.push_extracted(extract.cpu);
+        self.uplink.push_extracted(extract.uplink);
+        if let Some(t) = extract.collected_at_ms {
+            for (idx, val) in extract.window_obs {
+                self.window_obs.entry(idx).or_default().push((t, val));
+            }
+        }
+    }
+
+    pub fn finish(mut self) -> std::collections::BTreeMap<usize, Vec<MetricDelta>> {
+        let accumulators = [&self.retry, &self.cpu, &self.uplink];
+        let mut out = std::collections::BTreeMap::new();
+        for (idx, ac) in self.changes.iter().enumerate() {
+            if ac.change.surface != "stat_device" {
+                continue;
+            }
+            let Some(mac) = ac.change.entity_key.as_deref() else {
+                continue;
+            };
+            let eff_window = if let Corroboration::EventFound { occurred_at_ms, .. } =
+                ac.corroboration
+                && occurred_at_ms.saturating_add(CLOCK_SKEW_TOLERANCE_MS) >= self.window.start_ms
+                && occurred_at_ms <= self.window.end_ms.saturating_add(CLOCK_SKEW_TOLERANCE_MS)
+            {
+                Window {
+                    start_ms: occurred_at_ms,
+                    end_ms: occurred_at_ms,
+                }
+            } else {
+                let mut obs = self.window_obs.remove(&idx).unwrap_or_default();
+                obs.sort_by_key(|(t, _)| *t);
+                let last_from = obs
+                    .iter()
+                    .rev()
+                    .find(|(_, v)| v.as_ref() == ac.change.from.as_ref())
+                    .map(|(t, _)| *t);
+                let first_to = last_from.and_then(|lf| {
+                    obs.iter()
+                        .find(|(t, v)| *t > lf && v.as_ref() == ac.change.to.as_ref())
+                        .map(|(t, _)| *t)
+                });
+                match (last_from, first_to) {
+                    (Some(s), Some(e)) if s < e => Window {
+                        start_ms: s,
+                        end_ms: e,
+                    },
+                    _ => self.window,
+                }
+            };
+            let basis = match &ac.attribution {
+                Attribution::Attributed { prediction_id } => {
+                    format!(
+                        "attributed to {prediction_id} — grade via `uniscope grade --id {prediction_id}`"
+                    )
+                }
+                _ => {
+                    "correlational only — no prediction claims this change, so no counterfactual exists"
+                        .to_string()
+                }
+            };
+
+            let mut deltas = Vec::new();
+            for acc in accumulators {
+                let series = acc.build(mac);
+                let mut before = Vec::new();
+                let mut after = Vec::new();
+                for pt in &series.points {
+                    if pt.in_progress != Some(false) {
+                        continue;
+                    }
+                    let Some(val) = pt.value.filter(|v| v.is_finite()) else {
+                        continue;
+                    };
+                    let is_before = match series.source {
+                        crate::series::SourceKind::VendorBucketed => match pt.window_secs {
+                            Some(w_secs) => {
+                                pt.at_ms.saturating_add(w_secs.saturating_mul(1000))
+                                    <= eff_window.start_ms
+                            }
+                            None => pt.at_ms <= eff_window.start_ms,
+                        },
+                        crate::series::SourceKind::SnapshotSampled => {
+                            pt.at_ms <= eff_window.start_ms
+                        }
+                    };
+                    let is_after = pt.at_ms >= eff_window.end_ms;
+                    if is_before {
+                        before.push(val);
+                    } else if is_after {
+                        after.push(val);
+                    }
+                }
+                if before.len() < 2 || after.len() < 2 {
+                    continue;
+                }
+                before.sort_by(f64::total_cmp);
+                after.sort_by(f64::total_cmp);
+                let (Some(before_median), Some(after_median)) = (
+                    crate::grade::quantile(&before, 0.50),
+                    crate::grade::quantile(&after, 0.50),
+                ) else {
+                    continue;
+                };
+                deltas.push(MetricDelta {
+                    metric: series.metric.to_string(),
+                    unit: series.unit.to_string(),
+                    subject: mac.to_string(),
+                    before_median,
+                    before_samples: before.len(),
+                    after_median,
+                    after_samples: after.len(),
+                    delta: after_median - before_median,
+                    basis: basis.clone(),
+                });
+            }
+            if !deltas.is_empty() {
+                out.insert(idx, deltas);
+            }
+        }
+        out
     }
 }
 
@@ -1061,7 +1246,7 @@ fn effective_change_window(
 /// `series` medians (`ap.tx_retry_pct`, `device.cpu_pct`, and
 /// `device.uplink_speed_mbps`) across the log.
 ///
-/// Builds each `SeriesIndex` once (O(S * R)). Only settled, finite points
+/// Builds each `SeriesAccumulator` once (O(S * R)). Only settled, finite points
 /// strictly outside the change window are counted — vendor buckets whose end
 /// crosses `window.start_ms` are excluded from `before`, and at least 2 usable
 /// points are required on BOTH sides so no correlation is fabricated on sparse
@@ -1071,89 +1256,15 @@ pub fn correlate_changes_with_series(
     history: &[crate::series::SeriesInput],
     window: Window,
 ) -> std::collections::BTreeMap<usize, Vec<MetricDelta>> {
-    let retry_index = crate::series::SeriesIndex::new(history, &crate::series::RETRY_SPEC);
-    let cpu_index = crate::series::SeriesIndex::new(history, &crate::series::CPU_SPEC);
-    let uplink_index = crate::series::SeriesIndex::new(history, &crate::series::UPLINK_SPEED_SPEC);
-    let indexes = [&retry_index, &cpu_index, &uplink_index];
-
-    let mut out = std::collections::BTreeMap::new();
-    for (idx, ac) in changes.iter().enumerate() {
-        if ac.change.surface != "stat_device" {
-            continue;
-        }
-        let Some(mac) = ac.change.entity_key.as_deref() else {
-            continue;
-        };
-        let eff_window = effective_change_window(ac, mac, history, window);
-        let basis = match &ac.attribution {
-            Attribution::Attributed { prediction_id } => {
-                format!(
-                    "attributed to {prediction_id} — grade via `uniscope grade --id {prediction_id}`"
-                )
-            }
-            _ => {
-                "correlational only — no prediction claims this change, so no counterfactual exists"
-                    .to_string()
-            }
-        };
-
-        let mut deltas = Vec::new();
-        for index in indexes {
-            let series = index.build(mac);
-            let mut before = Vec::new();
-            let mut after = Vec::new();
-            for pt in &series.points {
-                if pt.in_progress != Some(false) {
-                    continue;
-                }
-                let Some(val) = pt.value.filter(|v| v.is_finite()) else {
-                    continue;
-                };
-                let is_before = match series.source {
-                    crate::series::SourceKind::VendorBucketed => match pt.window_secs {
-                        Some(w_secs) => {
-                            pt.at_ms.saturating_add(w_secs.saturating_mul(1000))
-                                <= eff_window.start_ms
-                        }
-                        None => pt.at_ms <= eff_window.start_ms,
-                    },
-                    crate::series::SourceKind::SnapshotSampled => pt.at_ms <= eff_window.start_ms,
-                };
-                let is_after = pt.at_ms >= eff_window.end_ms;
-                if is_before {
-                    before.push(val);
-                } else if is_after {
-                    after.push(val);
-                }
-            }
-            if before.len() < 2 || after.len() < 2 {
-                continue;
-            }
-            before.sort_by(f64::total_cmp);
-            after.sort_by(f64::total_cmp);
-            let (Some(before_median), Some(after_median)) = (
-                crate::grade::quantile(&before, 0.50),
-                crate::grade::quantile(&after, 0.50),
-            ) else {
-                continue;
-            };
-            deltas.push(MetricDelta {
-                metric: series.metric.to_string(),
-                unit: series.unit.to_string(),
-                subject: mac.to_string(),
-                before_median,
-                before_samples: before.len(),
-                after_median,
-                after_samples: after.len(),
-                delta: after_median - before_median,
-                basis: basis.clone(),
-            });
-        }
-        if !deltas.is_empty() {
-            out.insert(idx, deltas);
-        }
+    let plan = CorrelationPlan::new(changes, window);
+    if !plan.has_targets() {
+        return std::collections::BTreeMap::new();
     }
-    out
+    let mut acc = CorrelationAccumulator::new(&plan);
+    for input in history {
+        acc.push(plan.extract_snapshot(input));
+    }
+    acc.finish()
 }
 
 /// `show_quiet` is `diff --all`. The COUNT of muted changes is always printed,

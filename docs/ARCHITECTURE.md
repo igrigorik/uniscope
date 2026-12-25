@@ -56,14 +56,14 @@ The API key comes from `UNIFI_API_KEY` or, on macOS, a Keychain entry. It is nev
 | `fields` | Typed decode of controller JSON into `Option`-valued fields | Fill in an absent value |
 | `registry`, `transport` | The closed list of `(method, path)` reads; the HTTP session, with bounded response bodies and error text that carries the HTTP status and nothing from the body | Admit a write method |
 | `collect` | Site resolution (`I12`), the snapshot fetch plan (injecting discovered AP MACs into `report/hourly.ap`), bounded 4-worker parallel fetching, and `I21` `get/setting` projection | Mutate controller state or bypass `registry` |
-| `log` | The snapshot store (schema 5), site locking, the disposable index, the integrity and drift hashes, the config projection | Interpret |
+| `log` | The snapshot store (schema 5) with optional surface-filtered loading, site locking, the disposable index, the integrity and drift hashes, the config projection | Interpret |
 | `events` | Cursor-and-gap sync of the event feed, monthly `.jsonl.zst` archive rollover/verification, field-detail sidecars, per-client history, the collector run record | Merge surfaces by id |
 | `ruleset`, `quiet` | The embedded default ruleset and its overlay: classification, `[controller]`, `[retention]`, thresholds, redaction, `[[quiet]]` and rule-scoped `[[context]]` | Ignore an unknown key |
 | `diff`, `history`, `attribute` | Net difference between two snapshots; every observed transition across the log; attribution to predictions and corroboration against events | Change a snapshot |
 | `series` | The registered metrics, each with its window, vantage, source kind, and quartile summary | Mix instants with vendor buckets |
 | `check` | The rules. Each produces findings with evidence and a falsifier, or says it could not decide | Do I/O or read the clock |
 | `grade` | Arithmetic over a recorded prediction, a series, `history`-backed claim verification, and the log's own clock | Edit a prediction |
-| `cli` | One module per command (plus shared `corpus` loader and static TTY `progress`), exit-code contracts | Write to `stderr` outside `diag!` and `cli::progress` |
+| `cli` | One module per command (plus shared bounded-batch streaming `corpus` loader and static TTY `progress`), exit-code contracts | Write to `stderr` outside `diag!` and `cli::progress` |
 
 ## The network surface
 
