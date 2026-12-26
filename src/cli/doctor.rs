@@ -523,6 +523,42 @@ fn check_collector_runs(global: &GlobalArgs) -> Option<DoctorCheck> {
         mode.split('+')
             .all(|part| wider.split('+').any(|have| have == part))
     };
+    // Per-mode breakdown across every distinct mode recorded in `runs` (not
+    // only modes seen in `recent`), so a low-frequency `snapshot` schedule
+    // remains visible even when high-frequency `events` syncs fill `recent`.
+    let all_modes: std::collections::BTreeSet<&str> =
+        runs.iter().map(|r| r.mode.as_str()).collect();
+    let mode_summaries: std::collections::BTreeMap<&str, ModeSummary<'_>> = all_modes
+        .into_iter()
+        .map(|mode| {
+            let exact: Vec<_> = runs.iter().filter(|r| r.mode == mode).collect();
+            let recent_exact = &exact[exact.len().saturating_sub(RECENT_RUNS)..];
+            let recent_failed = recent_exact.iter().filter(|r| !r.ok).count();
+            let newest_exact = exact.last().expect("mode came from runs");
+            let of_mode = || {
+                runs.iter()
+                    .rev()
+                    .filter(move |r| r.mode == mode || (r.ok && covers(&r.mode, mode)))
+            };
+            let failed: Vec<_> = of_mode().take_while(|r| !r.ok).collect();
+            let last_ok = of_mode().find(|r| r.ok);
+            (
+                mode,
+                ModeSummary {
+                    recorded_runs: exact.len(),
+                    recent_runs: recent_exact.len(),
+                    recent_failed,
+                    consecutive_failures: failed.len(),
+                    last_run_ms: newest_exact.ts_ms,
+                    last_run_ok: newest_exact.ok,
+                    ever_succeeded: last_ok.is_some(),
+                    last_success_ms: last_ok.and_then(|r| r.ts_ms),
+                    last_error: failed.first().and_then(|r| r.error.as_deref()),
+                },
+            )
+        })
+        .collect();
+
     let failing_modes: Vec<FailingMode<'_>> = modes
         .into_iter()
         .filter_map(|mode| {
@@ -625,6 +661,7 @@ fn check_collector_runs(global: &GlobalArgs) -> Option<DoctorCheck> {
             "recent_failed": failed_recent,
             "consecutive_failures": streak.len(),
             "failing_modes": failing_modes,
+            "modes": mode_summaries,
             "last_run_ms": newest.ts_ms,
             "last_run_ok": newest.ok,
             "last_success_ms": last_success.and_then(|r| r.ts_ms),
@@ -632,6 +669,20 @@ fn check_collector_runs(global: &GlobalArgs) -> Option<DoctorCheck> {
             "unparsable_lines": unparsable,
         })),
     })
+}
+
+/// Per-mode collector health summary emitted under `details.modes.<mode>`.
+#[derive(serde::Serialize)]
+struct ModeSummary<'a> {
+    recorded_runs: usize,
+    recent_runs: usize,
+    recent_failed: usize,
+    consecutive_failures: usize,
+    last_run_ms: Option<u64>,
+    last_run_ok: bool,
+    ever_succeeded: bool,
+    last_success_ms: Option<u64>,
+    last_error: Option<&'a str>,
 }
 
 /// A collection mode whose newest run failed.

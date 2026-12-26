@@ -1375,3 +1375,74 @@ fn read_all_feed_for_window_walks_past_empty_head_and_clockless_tail_archives() 
 
     fs::remove_dir_all(&dir).ok();
 }
+
+#[test]
+fn read_all_feed_since_respects_bounds_archive_skip_dedupe_and_gaps() {
+    let dir = scratch("read-all-feed-since");
+    let events_dir = dir.join("events");
+    let archive_dir = events_dir.join("archive");
+    fs::create_dir_all(&archive_dir).unwrap();
+
+    let feb_ts = 1_770_000_000_000u64; // 2026-02
+    let jun_ts = 1_780_500_000_000u64; // 2026-06
+    let feb_line = json!({
+        "surface": "all",
+        "id": "e-feb",
+        "ts_ms": feb_ts,
+        "synced_at_ms": feb_ts,
+        "record": {"key": "A"}
+    });
+    let jun_line = json!({
+        "surface": "all",
+        "id": "e-jun",
+        "ts_ms": jun_ts,
+        "synced_at_ms": jun_ts,
+        "record": {"key": "B"}
+    });
+    let feb_zst = zstd::stream::encode_all(format!("{feb_line}\n").as_bytes(), 3).unwrap();
+    fs::write(archive_dir.join("2026-02.jsonl.zst"), feb_zst).unwrap();
+    fs::write(
+        events_dir.join("all.jsonl"),
+        format!(
+            "{jun_line}\n{jun_line}\n{}\n",
+            json!({"surface": "all", "gap": {"from_ms": jun_ts + 1, "to_ms": Value::Null, "detected_at_ms": jun_ts + 2}})
+        ),
+    )
+    .unwrap();
+
+    let all = uniscope::events::read_all_feed_since(&events_dir, None).unwrap();
+    assert_eq!(all.archives_read, 1);
+    assert_eq!(all.events.len(), 2);
+    assert_eq!(all.gaps.len(), 1);
+    assert_eq!(all.oldest_ts_ms, Some(feb_ts));
+    assert_eq!(all.newest_ts_ms, Some(jun_ts));
+
+    let inc = uniscope::events::read_all_feed_since(
+        &events_dir,
+        Some(uniscope::events::EventLowerBound::Inclusive(jun_ts)),
+    )
+    .unwrap();
+    assert_eq!(inc.archives_read, 0);
+    assert_eq!(inc.events.len(), 1);
+    assert_eq!(inc.events[0].id, "e-jun");
+
+    let exc = uniscope::events::read_all_feed_since(
+        &events_dir,
+        Some(uniscope::events::EventLowerBound::Exclusive(jun_ts)),
+    )
+    .unwrap();
+    assert_eq!(exc.archives_read, 0);
+    assert_eq!(exc.events.len(), 0);
+    assert_eq!(exc.gaps.len(), 1);
+
+    let max_exc = uniscope::events::read_all_feed_since(
+        &events_dir,
+        Some(uniscope::events::EventLowerBound::Exclusive(u64::MAX)),
+    )
+    .unwrap();
+    assert_eq!(max_exc.archives_read, 0);
+    assert_eq!(max_exc.events.len(), 0);
+    assert_eq!(max_exc.gaps.len(), 1);
+
+    fs::remove_dir_all(&dir).ok();
+}

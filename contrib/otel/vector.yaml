@@ -1,0 +1,161 @@
+# Starter Vector configuration for shipping uniscope offline JSON and events
+# to an OpenTelemetry (OTLP/HTTP) collector (OpenObserve, Grafana Alloy, otelcol, etc.).
+#
+# Best-effort external integration config (not tested in CI).
+# Verified end-to-end against Vector 0.63.0 (`vector validate` + live OTLP/HTTP
+# protobuf delivery to /v1/metrics and /v1/logs).
+#
+# Notes:
+#   - Replace `/usr/local/bin/uniscope`, the `events/all.jsonl` path, and `collector.example.com:4318`.
+#   - Uncomment `request.headers` under each sink for backends needing auth or routing headers.
+#   - Add `--data-dir` / `--site` to `command` if your store is not at the default location.
+#   - Tailing `events/all.jsonl` gives built-in byte-offset checkpointing, at the cost of
+#     unrendered `{DEVICE}` templates from the raw L0 record. If you want rendered messages,
+#     extracted `device`/`client`/`wlan` fields, or rolled monthly `.jsonl.zst` archives,
+#     poll `uniscope inspect events --after-ms <MS> --json` from a cron script instead.
+
+data_dir: /tmp/vector-uniscope  # or /var/lib/vector when run as a system service
+
+sources:
+  # `framing: { method: bytes }` reads each pretty-printed JSON stdout as one event.
+  # Vector `exec` still emits stdout on exit code 1 (`check` warnings / `doctor` failures).
+  uniscope_inspect:
+    type: exec
+    command: ["/usr/local/bin/uniscope", "inspect", "all", "--json"]
+    mode: scheduled
+    scheduled: { exec_interval_secs: 300 }
+    framing: { method: bytes }
+    decoding: { codec: json }
+
+  uniscope_check:
+    type: exec
+    command: ["/usr/local/bin/uniscope", "check", "--since", "24h", "--json"]
+    mode: scheduled
+    scheduled: { exec_interval_secs: 900 }
+    framing: { method: bytes }
+    decoding: { codec: json }
+
+  uniscope_doctor:
+    type: exec
+    command: ["/usr/local/bin/uniscope", "doctor", "--json"]
+    mode: scheduled
+    scheduled: { exec_interval_secs: 300 }
+    framing: { method: bytes }
+    decoding: { codec: json }
+
+  uniscope_events:
+    type: file
+    include: ["/home/you/.local/share/uniscope/sites/*/events/all.jsonl"]
+
+transforms:
+  radio_rows:
+    type: remap
+    inputs: [uniscope_inspect]
+    source: |
+      site = string!(.site)
+      out = []
+      for_each(array(.radios.rows) ?? []) -> |_i, r| {
+        row = { "site": site, "device": string(r.device_name) ?? string(r.device_mac) ?? "unknown", "radio": string(r.radio_name) ?? "", "band": string(r.band) ?? "" }
+        if is_float(r.cu_total_pct) || is_integer(r.cu_total_pct) { row.cu_total_pct = to_float!(r.cu_total_pct) }
+        if is_float(r.airtime_not_self_pct) || is_integer(r.airtime_not_self_pct) { row.airtime_not_self_pct = to_float!(r.airtime_not_self_pct) }
+        if is_float(r.tx_retries_pct) || is_integer(r.tx_retries_pct) { row.tx_retries_pct = to_float!(r.tx_retries_pct) }
+        if is_integer(r.num_sta) { row.num_sta = to_float!(r.num_sta) }
+        out = push(out, row)
+      }
+      . = out
+
+  check_rows:
+    type: remap
+    inputs: [uniscope_check]
+    source: |
+      crit = 0; warn = 0; info = 0
+      for_each(array(.findings) ?? []) -> |_i, f| {
+        if f.accepted != true {
+          if f.severity == "crit" { crit = crit + 1 } else if f.severity == "warn" { warn = warn + 1 } else if f.severity == "info" { info = info + 1 }
+        }
+      }
+      . = [
+        { "severity": "crit", "findings": to_float(crit) },
+        { "severity": "warn", "findings": to_float(warn) },
+        { "severity": "info", "findings": to_float(info) },
+        { "severity": "indeterminate", "findings": to_float(length(array(.indeterminate) ?? [])) },
+      ]
+
+  doctor_rows:
+    type: remap
+    inputs: [uniscope_doctor]
+    source: |
+      out = []
+      for_each(array(.checks) ?? []) -> |_i, c| {
+        if c.name == "collector" && is_object(c.details.modes) {
+          site = string(c.details.site) ?? "default"
+          for_each(object!(c.details.modes)) -> |mode, m| {
+            ok = if m.last_run_ok == true { 1.0 } else { 0.0 }
+            out = push(out, { "site": site, "mode": mode, "ok": ok, "failures": to_float!(m.consecutive_failures) })
+          }
+        }
+      }
+      . = out
+
+  radio_metrics:
+    type: log_to_metric
+    inputs: [radio_rows]
+    metrics:
+      - { type: gauge, field: cu_total_pct, name: uniscope_radio_cu_total_pct, tags: { site: "{{site}}", device: "{{device}}", radio: "{{radio}}", band: "{{band}}" } }
+      - { type: gauge, field: airtime_not_self_pct, name: uniscope_radio_airtime_not_self_pct, tags: { site: "{{site}}", device: "{{device}}", radio: "{{radio}}", band: "{{band}}" } }
+      - { type: gauge, field: tx_retries_pct, name: uniscope_radio_tx_retries_pct, tags: { site: "{{site}}", device: "{{device}}", radio: "{{radio}}", band: "{{band}}" } }
+      - { type: gauge, field: num_sta, name: uniscope_radio_clients, tags: { site: "{{site}}", device: "{{device}}", radio: "{{radio}}", band: "{{band}}" } }
+
+  check_metrics:
+    type: log_to_metric
+    inputs: [check_rows]
+    metrics:
+      - { type: gauge, field: findings, name: uniscope_check_findings, tags: { severity: "{{severity}}" } }
+
+  doctor_metrics:
+    type: log_to_metric
+    inputs: [doctor_rows]
+    metrics:
+      - { type: gauge, field: ok, name: uniscope_collector_ok, tags: { site: "{{site}}", mode: "{{mode}}" } }
+      - { type: gauge, field: failures, name: uniscope_collector_consecutive_failures, tags: { site: "{{site}}", mode: "{{mode}}" } }
+
+  # Vector's `codec: otlp` expects logs in OTLP `resourceLogs` shape (metrics encode natively).
+  event_logs:
+    type: remap
+    inputs: [uniscope_events]
+    source: |
+      p, err = parse_json(.message)
+      if err != null || !is_object(p) { abort }
+      ts_ns = ""; sev = "INFO"; body = ""; key = ""; id = ""
+      if is_object(p.gap) {
+        ts_ns = to_string((int(p.gap.detected_at_ms) ?? int!(p.gap.from_ms)) * 1000000)
+        sev = "WARN"; body = "event log gap recorded"; key = "UNISCOPE_EVENT_GAP"
+      } else if is_object(p.record) {
+        rec = p.record
+        key = string(rec.key) ?? string(rec.event) ?? "unknown"
+        if key == "CLIENT_ROAMED_2" { abort }
+        ts_ns = to_string(int!(p.ts_ms) * 1000000)
+        sev = string(rec.severity) ?? "INFO"
+        body = string(rec.message_raw) ?? string(rec.title_raw) ?? key
+        id = string(p.id) ?? ""
+      } else { abort }
+      . = { "resourceLogs": [{ "resource": { "attributes": [{ "key": "service.name", "value": { "stringValue": "uniscope" } }] }, "scopeLogs": [{ "logRecords": [{ "timeUnixNano": ts_ns, "severityText": sev, "body": { "stringValue": body }, "attributes": [{ "key": "uniscope.event.key", "value": { "stringValue": key } }, { "key": "uniscope.event.id", "value": { "stringValue": id } }] }] }] }] }
+
+sinks:
+  otlp_metrics:
+    type: opentelemetry
+    inputs: [radio_metrics, check_metrics, doctor_metrics]
+    protocol:
+      type: http
+      uri: "https://collector.example.com:4318/v1/metrics"
+      encoding: { codec: otlp }
+      # request: { headers: { Authorization: "Basic <token>" } }
+
+  otlp_logs:
+    type: opentelemetry
+    inputs: [event_logs]
+    protocol:
+      type: http
+      uri: "https://collector.example.com:4318/v1/logs"
+      encoding: { codec: otlp }
+      # request: { headers: { Authorization: "Basic <token>" } }

@@ -53,7 +53,7 @@ NAME          ON   BANDS  BTM  RRM  FT   PMF       WPA   DTIM(2/5)  ROAM_ASST
 example-wifi  yes  2g,5g  yes  no   yes  disabled  wpa2  1/3        na:-75
 ```
 
-`inspect` finds the newest snapshot by its filename stamp and decompresses only that one archive, however long the log is. Duplicate access-point names are told apart by a MAC suffix. Every view takes `--json` and `--limit`; views take `--device` or `--band` where they apply, and refuse inapplicable flags or an unknown `--device` with exit `2`.
+`inspect` finds the newest snapshot by its filename stamp and decompresses only that one archive, however long the log is (except `inspect events`, which reads the stored event log directly and works even without snapshots). Duplicate access-point names are told apart by a MAC suffix. Every view takes `--json` and `--limit`; snapshot views take `--device` or `--band` where they apply, `inspect events` takes `--since <DURATION>` or `--after-ms <MS>`, and inapplicable flags or an unknown `--device` are refused with exit `2`.
 
 | View | Shows |
 |---|---|
@@ -63,6 +63,8 @@ example-wifi  yes  2g,5g  yes  no   yes  disabled  wpa2  1/3        na:-75
 | `inspect ports` | Wired ports of switches and access points: link speed, errors, spanning-tree state/changes, PoE draw, and connected `PEER` (joined across `uplink`, `lldp_table`, and wired `stat_sta`). Devices that omitted `port_table` are listed separately; an empty `port_table: []` contributes no port rows |
 | `inspect clients --limit 20` | Clients, wireless first with weakest signal on top (and `<switch>#<port>` for wired clients): AP/switch port, band, PHY rate, signal, retry percentage, and manufacturer `OUI` |
 | `inspect wan` | The gateway's own view of its uplink: status, availability, probe latency, drops |
+| `inspect all --json` | All six newest-snapshot views (`radios`, `neighbors`, `wlans`, `ports`, `clients`, `wan`) in one decompression, preserving per-surface `surface_absent` flags |
+| `inspect events --since 24h` | Stored controller events across compressed monthly `events/archive/*.jsonl.zst` files and active `events/all.jsonl` (newest first, with rendered messages, explicit `gaps`, and `anomalies`). `--since` anchors on the event log's newest event or poll timestamp; `--after-ms <MS>` returns events strictly after that epoch millisecond (omit `--limit` when using `--after-ms` as a cursor) |
 
 A snapshot holds what the controller returned during one collection run. A setting is exact for the moment it was fetched. A reading such as `CU%` or a retry percentage is the controller's trailing average over an interval it does not document. Neither says how long the value has held.
 

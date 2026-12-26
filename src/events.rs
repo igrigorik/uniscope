@@ -1283,6 +1283,169 @@ pub fn scan_filtered_all_feed(
     Ok(out)
 }
 
+/// Inclusive or strictly exclusive lower timestamp bound for [`read_all_feed_since`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EventLowerBound {
+    /// Keep events with `ts_ms >= bound`.
+    Inclusive(u64),
+    /// Keep events with `ts_ms > bound` (cursor-friendly).
+    Exclusive(u64),
+}
+
+impl EventLowerBound {
+    fn matches_ts(self, ts_ms: u64) -> bool {
+        match self {
+            Self::Inclusive(m) => ts_ms >= m,
+            Self::Exclusive(m) => ts_ms > m,
+        }
+    }
+
+    fn archive_overlaps(self, end_exclusive_ms: u64) -> bool {
+        match self {
+            Self::Inclusive(m) => end_exclusive_ms > m,
+            Self::Exclusive(m) => m.checked_add(1).is_some_and(|next| end_exclusive_ms > next),
+        }
+    }
+
+    fn gap_overlaps(self, gap: &Gap) -> bool {
+        match self {
+            Self::Inclusive(m) => gap.to_ms.is_none_or(|to| to >= m) || gap.from_ms >= m,
+            Self::Exclusive(m) => gap.to_ms.is_none_or(|to| to > m) || gap.from_ms > m,
+        }
+    }
+}
+
+/// One deduplicated event row loaded by [`read_all_feed_since`].
+#[derive(Debug, Clone)]
+pub struct InspectedEvent {
+    pub id: String,
+    pub ts_ms: u64,
+    pub synced_at_ms: Option<u64>,
+    pub record: Value,
+}
+
+/// Result of reading `<events_dir>/archive/*.jsonl.zst` + `all.jsonl` for
+/// offline inspection (`inspect events`).
+#[derive(Debug, Default)]
+pub struct InspectedEventFeed {
+    pub events: Vec<InspectedEvent>,
+    pub gaps: Vec<Gap>,
+    pub anomalies: usize,
+    pub archives_read: usize,
+    pub oldest_ts_ms: Option<u64>,
+    pub newest_ts_ms: Option<u64>,
+}
+
+/// Read stored events and overlapping [`Gap`] markers across
+/// `<events_dir>/archive/YYYY-MM.jsonl.zst` and `<events_dir>/all.jsonl`.
+///
+/// Closed UTC month archives whose exclusive end lies at or before `lower_bound`
+/// are skipped without decompression. Duplicate event IDs across archive and
+/// active-log boundaries are deduplicated (I18 / I31), and malformed lines or
+/// unrecognized files in `archive/` are counted in `anomalies` rather than
+/// silently ignored (Rule 3a).
+pub fn read_all_feed_since(
+    events_dir: &Path,
+    lower_bound: Option<EventLowerBound>,
+) -> Result<InspectedEventFeed, String> {
+    let listing = list_event_archives(events_dir).map_err(|e| e.to_string())?;
+    let mut out = InspectedEventFeed::default();
+    for anomaly in &listing.anomalies {
+        if anomaly.kind == crate::log::AnomalyKind::Unrecognized {
+            out.anomalies += 1;
+        }
+    }
+
+    let mut seen_ids = std::collections::HashSet::new();
+    let mut process_line = |trimmed: &str| {
+        if trimmed.is_empty() {
+            return;
+        }
+        match serde_json::from_str::<StreamLineHead>(trimmed) {
+            Ok(StreamLineHead {
+                id: Some(_),
+                ts_ms: Some(ts_ms),
+                record: Some(_),
+                gap: None,
+                ..
+            }) => {
+                if !lower_bound.is_none_or(|b| b.matches_ts(ts_ms)) {
+                    return;
+                }
+                match serde_json::from_str::<StreamLine>(trimmed) {
+                    Ok(StreamLine::Event {
+                        id,
+                        ts_ms,
+                        synced_at_ms,
+                        record,
+                        ..
+                    }) => {
+                        if seen_ids.insert(id.clone()) {
+                            out.oldest_ts_ms =
+                                Some(out.oldest_ts_ms.map_or(ts_ms, |prev| prev.min(ts_ms)));
+                            out.newest_ts_ms =
+                                Some(out.newest_ts_ms.map_or(ts_ms, |prev| prev.max(ts_ms)));
+                            out.events.push(InspectedEvent {
+                                id,
+                                ts_ms,
+                                synced_at_ms,
+                                record,
+                            });
+                        }
+                    }
+                    _ => out.anomalies += 1,
+                }
+            }
+            Ok(StreamLineHead {
+                id: None,
+                ts_ms: None,
+                record: None,
+                gap: Some(gap),
+                ..
+            }) => {
+                if lower_bound.is_none_or(|b| b.gap_overlaps(&gap)) {
+                    out.gaps.push(gap);
+                }
+            }
+            _ => out.anomalies += 1,
+        }
+    };
+
+    for arch in &listing.archives {
+        if lower_bound.is_none_or(|b| b.archive_overlaps(arch.end_exclusive_ms)) {
+            let bytes = decompress_archive(&arch.path).map_err(|e| e.to_string())?;
+            let text = std::str::from_utf8(&bytes)
+                .map_err(|e| format!("{}: invalid UTF-8 ({e})", arch.path.display()))?;
+            out.archives_read += 1;
+            for line in text.lines() {
+                process_line(line.trim());
+            }
+        }
+    }
+
+    let all_path = events_dir.join("all.jsonl");
+    match fs::File::open(&all_path) {
+        Ok(file) => {
+            let mut reader = BufReader::with_capacity(64 * 1024, file);
+            let mut line = String::new();
+            loop {
+                line.clear();
+                let n = reader.read_line(&mut line).map_err(|e| e.to_string())?;
+                if n == 0 {
+                    break;
+                }
+                process_line(line.trim());
+            }
+        }
+        Err(e)
+            if e.kind() == std::io::ErrorKind::NotFound
+                && fs::symlink_metadata(&all_path).is_err() => {}
+        Err(e) => return Err(format!("{}: {e}", all_path.display())),
+    }
+
+    Ok(out)
+}
+
 /// Window-scoped reader over `<events_dir>/archive/*.jsonl.zst` + `all.jsonl`
 /// for `diff` attribution (`crate::attribute::feed_state_over` and
 /// `feed_has_admin_plane_rows`).
