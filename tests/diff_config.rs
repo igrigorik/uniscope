@@ -38,6 +38,7 @@ fn snapshot_of(responses: Map<String, Value>, at_ms: u64) -> Snapshot {
         duration_ms: 1,
         drift_hash: drift_hash(&projection),
         drift_basis: drift_basis(&rules()),
+        withheld: std::collections::BTreeMap::new(),
         fetches: vec![],
         responses,
     }
@@ -157,61 +158,53 @@ fn wlanconf_field_change_uses_the_bare_vendor_path() {
 }
 
 #[test]
-fn secret_convention_values_are_redacted_but_the_change_is_reported() {
+fn credential_fields_are_omitted_by_scrub_while_output_redact_backstop_still_masks_reports() {
+    // 1. Capture/projection scrub (I21a): credential fields (`x_passphrase`) are
+    //    omitted from `config_projection` even if present on an un-migrated body.
     let mut base = corpus_responses();
     let mut changed = base.clone();
     base.get_mut("rest_wlanconf").unwrap()["data"][0]["x_passphrase"] = json!("old-secret");
     changed.get_mut("rest_wlanconf").unwrap()["data"][0]["x_passphrase"] = json!("new-secret");
 
-    let (changes, _) = diff_snapshots(
+    let (scrubbed_changes, _) = diff_snapshots(
         &snapshot_of(base, 1000),
         &snapshot_of(changed, 2000),
+        &rules(),
+    );
+    assert!(
+        scrubbed_changes.is_empty(),
+        "credential field x_passphrase should be omitted by scrub: {scrubbed_changes:?}"
+    );
+
+    // 2. Output redaction backstop: non-credential `*key*` fields (e.g.
+    //    `wireguard_public_key`, spared by `[scrub]`) and custom `[output].redact`
+    //    patterns still report the change while withholding values.
+    let mut pub_base = corpus_responses();
+    let mut pub_changed = pub_base.clone();
+    pub_base.get_mut("rest_wlanconf").unwrap()["data"][0]["wireguard_public_key"] =
+        json!("old-pub-val");
+    pub_changed.get_mut("rest_wlanconf").unwrap()["data"][0]["wireguard_public_key"] =
+        json!("new-pub-val");
+    let (changes, _) = diff_snapshots(
+        &snapshot_of(pub_base, 1000),
+        &snapshot_of(pub_changed, 2000),
         &rules(),
     );
     assert_eq!(changes.len(), 1);
     let serialized = serde_json::to_string(&changes).unwrap();
     assert!(
-        !serialized.contains("old-secret") && !serialized.contains("new-secret"),
-        "secret values leaked into the report: {serialized}"
+        !serialized.contains("old-pub-val") && !serialized.contains("new-pub-val"),
+        "redacted value leaked into the report: {serialized}"
     );
-    assert!(
-        changes[0].path.contains("x_passphrase"),
-        "the CHANGE is the signal"
-    );
+    assert_eq!(changes[0].path, "wireguard_public_key");
     assert_eq!(
         changes[0].to,
         Some(json!("<redacted: secret value changed>"))
     );
 }
 
-/// The surface the safety claim is actually about. Exclude-mode classification
-/// made the WHOLE device object configuration, which newly admits vendor
-/// secret fields that do NOT carry the `x_` prefix — `syslog_key` (64 hex
-/// chars, present on 7 of 7 live devices) and `guest_token` (32 chars, 5 of 7).
-/// A redactor that is an inclusion list of two prefixes would print both in
-/// plaintext into `--json`: the classifier fails toward "configuration",
-/// so the redactor has to fail toward "withheld".
 #[test]
-fn device_secrets_without_the_x_prefix_are_redacted_too() {
-    // `guest_token` rotates automatically on AP reboot/SSID reprovision so the
-    // shipped ruleset classifies it as telemetry; test both shipped config
-    // fields (`syslog_key`, `provision_token`) and `guest_token` when opted
-    // back into config via `also_config`.
-    let mut base_check = corpus_responses();
-    let mut changed_check = base_check.clone();
-    base_check.get_mut("stat_device").unwrap()["data"][0]["guest_token"] = json!("old-token-value");
-    changed_check.get_mut("stat_device").unwrap()["data"][0]["guest_token"] =
-        json!("new-token-value");
-    let (default_changes, _) = diff_snapshots(
-        &snapshot_of(base_check, 1000),
-        &snapshot_of(changed_check, 2000),
-        &rules(),
-    );
-    assert!(
-        !default_changes.iter().any(|c| c.path == "guest_token"),
-        "ephemeral guest_token rotation should be classified as telemetry by default"
-    );
-
+fn device_secrets_without_the_x_prefix_are_omitted_even_when_opted_into_config() {
     let guest_cfg_rules = Ruleset::parse_overlay_str(
         "[classify.stat_device]\nalso_telemetry = []\nalso_config = [\"guest_token\"]\n",
         "test-overlay",
@@ -243,16 +236,9 @@ fn device_secrets_without_the_x_prefix_are_redacted_too() {
             &snapshot_of(changed, 2000),
             &active_rules,
         );
-        let serialized = serde_json::to_string(&changes).unwrap();
         assert!(
-            !serialized.contains(&old) && !serialized.contains(&new),
-            "{field} value leaked into the report: {serialized}"
-        );
-        // ...and the CHANGE is still reported. Withholding the value must not
-        // become withholding the fact, or a key rotation goes unrecorded.
-        assert!(
-            changes.iter().any(|c| c.path == field),
-            "{field} change was suppressed entirely, not just its value"
+            changes.is_empty(),
+            "{field} must be omitted by capture/projection scrub: {changes:?}"
         );
     }
 }

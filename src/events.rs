@@ -205,7 +205,7 @@ pub fn list_event_archives(events_dir: &Path) -> Result<EventArchiveListing, Syn
     Ok(listing)
 }
 
-fn decompress_archive(path: &Path) -> Result<Vec<u8>, SyncError> {
+pub(crate) fn decompress_archive(path: &Path) -> Result<Vec<u8>, SyncError> {
     let compressed =
         fs::read(path).map_err(|e| SyncError::Io(format!("{}: {e}", path.display())))?;
     crate::log::decompress_bounded(&compressed, MAX_EVENT_ARCHIVE_DECOMPRESSED_BYTES)
@@ -447,6 +447,7 @@ impl EventStore {
     pub fn open(root: &Path, site_internal_name: &str) -> Result<Self, SyncError> {
         crate::log::validate_site_name(site_internal_name).map_err(SyncError::Io)?;
         let site_dir = root.join("sites").join(site_internal_name);
+        crate::log::check_no_interrupted_migration(&site_dir).map_err(SyncError::Io)?;
         let dir = site_dir.join("events");
         crate::log::ensure_private_dir(&site_dir).map_err(|e| SyncError::Io(e.to_string()))?;
         crate::log::ensure_private_dir(&dir).map_err(|e| SyncError::Io(e.to_string()))?;
@@ -537,7 +538,11 @@ impl EventStore {
     /// Load the full sidecar stamp (ask time + optional high-water cursor).
     fn load_sidecar_stamp_full(&self, surface: &str) -> Option<SidecarStamp> {
         let text = fs::read_to_string(self.sidecar_stamp_path(surface)).ok()?;
-        serde_json::from_str::<SidecarStamp>(&text).ok()
+        let mut stamp = serde_json::from_str::<SidecarStamp>(&text).ok()?;
+        stamp
+            .ids_at_high_water
+            .retain(|id| !crate::scrub::has_secret_content(id));
+        Some(stamp)
     }
 
     /// When we last completed a sync of `surface`. `None` = never, or the stamp
@@ -579,11 +584,22 @@ impl EventStore {
 
     pub fn load_cursor(&self) -> Result<Option<Cursor>, SyncError> {
         match fs::read_to_string(self.cursor_path()) {
-            Ok(text) => serde_json::from_str(&text)
-                .map(Some)
-                // A corrupt cursor is a loud stop, not a silent restart-from-
-                // scratch: restarting would re-append the whole feed history.
-                .map_err(|e| SyncError::CursorCorrupt(e.to_string())),
+            Ok(text) => {
+                let cur: Cursor = serde_json::from_str(&text)
+                    // A corrupt cursor is a loud stop, not a silent restart-from-
+                    // scratch: restarting would re-append the whole feed history.
+                    .map_err(|e| SyncError::CursorCorrupt(e.to_string()))?;
+                if cur
+                    .ids_at_high_water
+                    .iter()
+                    .any(|id| crate::scrub::has_secret_content(id))
+                {
+                    return Err(SyncError::CursorCorrupt(
+                        "cursor high-water id contains secret-shaped material".to_string(),
+                    ));
+                }
+                Ok(Some(cur))
+            }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
             Err(e) => Err(SyncError::Io(e.to_string())),
         }
@@ -1541,7 +1557,26 @@ pub fn backfill_category<F: Fetcher>(
     endpoint: &Endpoint,
     now_ms: Option<u64>,
 ) -> Result<SyncReport, SyncError> {
+    let default_rules =
+        crate::ruleset::Ruleset::embedded().expect("embedded default ruleset parses");
+    backfill_category_with_ruleset(fetcher, site, store, endpoint, now_ms, &default_rules)
+}
+
+/// Ruleset-aware backfill category sync so `[capture].scrub` rules apply to live
+/// sidecar event capture.
+pub fn backfill_category_with_ruleset<F: Fetcher>(
+    fetcher: &F,
+    site: &Site,
+    store: &EventStore,
+    endpoint: &Endpoint,
+    now_ms: Option<u64>,
+    ruleset: &crate::ruleset::Ruleset,
+) -> Result<SyncReport, SyncError> {
     let _lock = crate::log::SiteLock::acquire(store.site_dir())
+        .map_err(|e| SyncError::Io(e.to_string()))?;
+    crate::log::check_no_interrupted_migration(store.site_dir()).map_err(SyncError::Io)?;
+    let was_empty = !crate::log::site_has_data_artifacts(store.site_dir());
+    crate::log::mark_store_mixed_before_write(store.site_dir(), ruleset.scrub_fingerprint())
         .map_err(|e| SyncError::Io(e.to_string()))?;
     let surface = endpoint.name();
     let path = store.backfill_path(surface);
@@ -1598,7 +1633,11 @@ pub fn backfill_category<F: Fetcher>(
                         saw_strictly_below_hw = true;
                     }
                 }
-                _ => fresh.push((ts, id, row.clone())),
+                _ => {
+                    let mut scrubbed = row.clone();
+                    crate::scrub::scrub_event_record_for_surface(surface, &mut scrubbed, ruleset);
+                    fresh.push((ts, id, scrubbed));
+                }
             }
         }
         if saw_strictly_below_hw {
@@ -1699,6 +1738,12 @@ pub fn backfill_category<F: Fetcher>(
     // Record the ASK and updated high-water cursor, whether or not anything
     // arrived.
     store.write_sidecar_stamp(surface, now_ms, next_hw_ts, next_hw_ids)?;
+    crate::log::init_store_stamp_after_first_write(
+        store.site_dir(),
+        was_empty,
+        ruleset.scrub_fingerprint(),
+    )
+    .map_err(|e| SyncError::Io(e.to_string()))?;
 
     Ok(SyncReport {
         appended: fresh.len(),
@@ -1737,6 +1782,7 @@ pub struct CollectorRun {
 pub fn append_collector_run(site_dir: &Path, run: &CollectorRun) -> Result<(), String> {
     crate::log::ensure_private_dir(site_dir).map_err(|e| e.to_string())?;
     let _lock = crate::log::SiteLock::acquire(site_dir).map_err(|e| e.to_string())?;
+    crate::log::check_no_interrupted_migration(site_dir)?;
     let path = site_dir.join(COLLECTOR_RUNS_FILE);
     let line = serde_json::to_string(run).map_err(|e| e.to_string())?;
     let needs_terminator = file_needs_newline_terminator(&path).map_err(|e| e.to_string())?;
@@ -1804,7 +1850,25 @@ pub fn sync_client_connection<F: Fetcher>(
     mac: &Mac,
     now_ms: Option<u64>,
 ) -> Result<SyncReport, SyncError> {
+    let default_rules =
+        crate::ruleset::Ruleset::embedded().expect("embedded default ruleset parses");
+    sync_client_connection_with_ruleset(fetcher, site, store, mac, now_ms, &default_rules)
+}
+
+/// Ruleset-aware per-client connection log sync.
+pub fn sync_client_connection_with_ruleset<F: Fetcher>(
+    fetcher: &F,
+    site: &Site,
+    store: &EventStore,
+    mac: &Mac,
+    now_ms: Option<u64>,
+    ruleset: &crate::ruleset::Ruleset,
+) -> Result<SyncReport, SyncError> {
     let _lock = crate::log::SiteLock::acquire(store.site_dir())
+        .map_err(|e| SyncError::Io(e.to_string()))?;
+    crate::log::check_no_interrupted_migration(store.site_dir()).map_err(SyncError::Io)?;
+    let was_empty = !crate::log::site_has_data_artifacts(store.site_dir());
+    crate::log::mark_store_mixed_before_write(store.site_dir(), ruleset.scrub_fingerprint())
         .map_err(|e| SyncError::Io(e.to_string()))?;
     let surface = client_connection_surface(mac);
     let path = store.backfill_path(&surface);
@@ -1834,7 +1898,13 @@ pub fn sync_client_connection<F: Fetcher>(
         if !seen_this_run.insert(id.clone()) {
             continue;
         }
-        fresh.push((ts, id, row.clone()));
+        let mut scrubbed = row.clone();
+        crate::scrub::scrub_event_record_for_surface(
+            "system_log_client_connection",
+            &mut scrubbed,
+            ruleset,
+        );
+        fresh.push((ts, id, scrubbed));
     }
 
     let classified_high_water = fresh.iter().map(|(ts, _, _)| *ts).max();
@@ -1891,6 +1961,12 @@ pub fn sync_client_connection<F: Fetcher>(
         (None, None) => (None, Vec::new()),
     };
     store.write_sidecar_stamp(&surface, now_ms, next_hw_ts, next_hw_ids)?;
+    crate::log::init_store_stamp_after_first_write(
+        store.site_dir(),
+        was_empty,
+        ruleset.scrub_fingerprint(),
+    )
+    .map_err(|e| SyncError::Io(e.to_string()))?;
 
     Ok(SyncReport {
         appended: fresh.len(),
@@ -1918,6 +1994,9 @@ fn identity_of(row: &Value) -> Result<(u64, String), String> {
         .and_then(Value::as_str)
         .ok_or("no string `id` or `_id`")?
         .to_string();
+    if crate::scrub::has_secret_content(&id) {
+        return Err("event `id` contains secret-shaped material; refusing to persist in stream header or cursor".to_string());
+    }
     let ts = row
         .get("timestamp")
         .and_then(Value::as_u64)
@@ -1942,7 +2021,24 @@ pub fn sync_events<F: Fetcher>(
     store: &EventStore,
     now_ms: Option<u64>,
 ) -> Result<SyncReport, SyncError> {
+    let default_rules =
+        crate::ruleset::Ruleset::embedded().expect("embedded default ruleset parses");
+    sync_events_with_ruleset(fetcher, site, store, now_ms, &default_rules)
+}
+
+/// Ruleset-aware site event feed sync.
+pub fn sync_events_with_ruleset<F: Fetcher>(
+    fetcher: &F,
+    site: &Site,
+    store: &EventStore,
+    now_ms: Option<u64>,
+    ruleset: &crate::ruleset::Ruleset,
+) -> Result<SyncReport, SyncError> {
     let _lock = crate::log::SiteLock::acquire(store.site_dir())
+        .map_err(|e| SyncError::Io(e.to_string()))?;
+    crate::log::check_no_interrupted_migration(store.site_dir()).map_err(SyncError::Io)?;
+    let was_empty = !crate::log::site_has_data_artifacts(store.site_dir());
+    crate::log::mark_store_mixed_before_write(store.site_dir(), ruleset.scrub_fingerprint())
         .map_err(|e| SyncError::Io(e.to_string()))?;
     let cursor = store.load_cursor()?;
 
@@ -2003,7 +2099,15 @@ pub fn sync_events<F: Fetcher>(
                         saw_strictly_below_hw = true;
                     }
                 }
-                _ => fresh.push((ts, id, row.clone())),
+                _ => {
+                    let mut scrubbed = row.clone();
+                    crate::scrub::scrub_event_record_for_surface(
+                        "system_log_all",
+                        &mut scrubbed,
+                        ruleset,
+                    );
+                    fresh.push((ts, id, scrubbed));
+                }
             }
         }
         if saw_strictly_below_hw {
@@ -2146,6 +2250,12 @@ pub fn sync_events<F: Fetcher>(
             }
         }
     }
+    crate::log::init_store_stamp_after_first_write(
+        store.site_dir(),
+        was_empty,
+        ruleset.scrub_fingerprint(),
+    )
+    .map_err(|e| SyncError::Io(e.to_string()))?;
 
     Ok(SyncReport {
         appended: fresh.len(),

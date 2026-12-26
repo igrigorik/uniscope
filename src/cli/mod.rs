@@ -9,6 +9,7 @@ mod doctor;
 mod grade;
 mod history;
 mod inspect;
+mod migrate;
 mod predict;
 mod progress;
 mod prune;
@@ -118,6 +119,7 @@ Experiment:
 Setup:
   uniscope config <init|path|defaults>       Create starter config, show its path, or print defaults
   uniscope doctor [--controller [url]]       Check config, credentials, log health, and controller access
+  uniscope migrate [--dry-run]               Upgrade local store schema and apply [capture] scrub rules
   uniscope prune [--older-than <dur>]        Preview or delete local log artifacts past retention
   uniscope skills <list|show|add>            List, print, or install the bundled agent skill
 
@@ -320,6 +322,31 @@ impl SiteContext {
             }
         };
         let site_dir = data_dir.join("sites").join(&site);
+        {
+            let _shared_lock = match uniscope::log::SiteLock::acquire_shared_if_exists(&site_dir) {
+                Ok(lock) => lock,
+                Err(e) => {
+                    diag!("uniscope: acquiring shared site lock: {e}");
+                    return Err(ExitCode::from(2));
+                }
+            };
+            match uniscope::log::inspect_site_store_state(&site_dir, &ruleset) {
+                uniscope::log::SiteStoreState::RequiresMigrate { reason } => {
+                    diag!("uniscope: site {site}: {reason}");
+                    return Err(ExitCode::from(2));
+                }
+                uniscope::log::SiteStoreState::FromTheFuture { found, supported } => {
+                    diag!(
+                        "uniscope: site {site}: store uses schema {found}, which is newer than \
+                         supported {supported}; upgrade uniscope"
+                    );
+                    return Err(ExitCode::from(2));
+                }
+                uniscope::log::SiteStoreState::Empty
+                | uniscope::log::SiteStoreState::Current(_)
+                | uniscope::log::SiteStoreState::ScrubOutdated { .. } => {}
+            }
+        }
         Ok(SiteContext {
             data_dir,
             ruleset,
@@ -409,6 +436,8 @@ enum Command {
     Config(ConfigArgs),
     /// Check config, credentials, local log health, and optional controller access.
     Doctor(DoctorArgs),
+    /// Upgrade local store schema and scrub withheld fields across snapshots and events.
+    Migrate(MigrateArgs),
     /// Preview or delete local log artifacts older than `[retention]` or `--older-than`.
     Prune(PruneArgs),
 }
@@ -1019,6 +1048,30 @@ pub(crate) struct DoctorArgs {
 
 #[derive(Args)]
 #[command(after_help = cli_footer!(
+    notes: "  Rewrites snapshots and event streams in a staged copy under site lock, preserving ledger.jsonl.\n  Without --site, migrates every site directory under --data-dir.",
+    examples: [
+        "uniscope migrate --dry-run",
+        "uniscope migrate",
+    ],
+    exit_0: "migrated store(s) to current schema and [capture] scrub policy (or completed --dry-run)",
+    exit_1: "unexpected serialization error",
+    exit_2: "refused: bad config, missing site, corrupt/unrecognized artifact, or future schema"
+))]
+pub(crate) struct MigrateArgs {
+    #[command(flatten)]
+    pub(crate) cfg: RulesetConfigArg,
+
+    /// Preview rewrite and withheld-field counts without modifying files.
+    #[arg(long)]
+    pub(crate) dry_run: bool,
+
+    /// Emit machine-readable migration report JSON.
+    #[arg(long)]
+    pub(crate) json: bool,
+}
+
+#[derive(Args)]
+#[command(after_help = cli_footer!(
     notes: "  Dry-run by default; anchors cutoffs on newest clocked snapshot and protects ledger windows.",
     examples: [
         "uniscope prune",
@@ -1075,6 +1128,7 @@ pub(crate) fn run() -> ExitCode {
         Command::Skills(args) => skills::run(args),
         Command::Config(args) => config::run(args, global),
         Command::Doctor(args) => doctor::run(args, global),
+        Command::Migrate(args) => migrate::run(args, global),
         Command::Prune(args) => prune::run(args, global),
     }
 }

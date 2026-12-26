@@ -39,6 +39,7 @@ fn append_snapshot(root: &Path, site: &str, at_ms: u64) {
         duration_ms: 1,
         drift_hash: drift_hash(&projection),
         drift_basis: drift_basis(&rs),
+        withheld: std::collections::BTreeMap::new(),
         fetches: vec![],
         responses,
     };

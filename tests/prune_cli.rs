@@ -51,6 +51,7 @@ fn append_snap(
         duration_ms: 1,
         drift_hash: drift_hash(&projection),
         drift_basis: drift_basis(ruleset),
+        withheld: std::collections::BTreeMap::new(),
         fetches: Vec::new(),
         responses,
     };

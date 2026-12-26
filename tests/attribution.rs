@@ -992,6 +992,7 @@ fn claimable_paths_agree_with_the_paths_diff_emits() {
         duration_ms: 1,
         drift_hash: "0".to_string(),
         drift_basis: uniscope::log::drift_basis(&rs),
+        withheld: std::collections::BTreeMap::new(),
         fetches: vec![],
         responses: r,
     };

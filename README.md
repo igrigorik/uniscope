@@ -204,7 +204,7 @@ A confirmed prediction shows the metric did what was written down in advance. It
 ## Boundaries
 
 - **It never writes to the controller.** There is no command, flag or credential that does. What that guarantee rests on, and what the tool does to protect your API key, is in [SECURITY.md](SECURITY.md).
-- **Snapshots hold what the controller returned,** including Wi-Fi passphrases and device keys. Never share the snapshot archives. Reports are safer and still worth reading before you publish one.
+- **Keep the local store private.** Capture scrubbing strips known credential fields (`x_passphrase`, device keys, VPN private configs, plus `[capture].scrub`) before writing to disk, and `uniscope migrate` keeps existing stores aligned with current schema and scrub rules — but MACs, SSIDs, hostnames, and unfamiliar vendor fields remain on disk unencrypted. Never share raw store archives, and review reports before publishing. See [SECURITY.md](SECURITY.md).
 - **UniFi only.** Built exclusively for UniFi Network (`10.1+` on UniFi OS; verified on `10.5.67` through `11.1.61`). On Network `11.x` where the hourly report endpoints return HTTP 200 with no rows, `check` says so and falls back to rules that sample from snapshots. `collect --platform classic` supports the self-hosted controller path layout (fixture-tested; primary target is UniFi OS `10.1+`).
 - **It owns observation and grading, not actuation.** [`unpoller`](https://github.com/unpoller/unpoller) exports metrics to dashboards; [`unifi-mcp`](https://github.com/sirkirby/unifi-mcp), [Terraform](https://github.com/ubiquiti-community/terraform-provider-unifi), or the Console UI apply changes while `uniscope` keeps the flight record and grades whether they worked.
 - **CLI, JSON, and log are the public contract.** `src/lib.rs` is internal and may change between releases.
@@ -218,7 +218,7 @@ A confirmed prediction shows the metric did what was written down in advance. It
 | [`symptoms.md`](skills/uniscope/references/symptoms.md) | From a complaint to the commands that test it |
 | [`experiments.md`](skills/uniscope/references/experiments.md) | Predicting a change and grading it |
 | [`config.md`](skills/uniscope/references/config.md) | Controller defaults, retention horizons, accepting a known condition, muting a field, moving a threshold |
-| [`operations.md`](skills/uniscope/references/operations.md) | Collecting, scheduling, `doctor`, `prune`, and the macOS permission |
+| [`operations.md`](skills/uniscope/references/operations.md) | Collecting, scheduling, `doctor`, `migrate`, `prune`, and the macOS permission |
 | [`SKILL.md`](skills/uniscope/SKILL.md) | The agent skill: how to reason with the output |
 | [`ARCHITECTURE.md`](docs/ARCHITECTURE.md) | Layers, the numbered invariants, the network surface, testing |
 | [`SECURITY.md`](SECURITY.md) | What is protected, what is not, and how to report a problem |

@@ -407,6 +407,7 @@ fn append_snap(
         duration_ms: 1,
         drift_hash: String::new(),
         drift_basis: vec![],
+        withheld: std::collections::BTreeMap::new(),
         fetches,
         responses,
     };
@@ -790,6 +791,7 @@ fn verify_claims_separates_observed_from_not_observed_without_mutating_verdict()
                 duration_ms: 1,
                 drift_hash: String::new(),
                 drift_basis: vec![],
+                withheld: std::collections::BTreeMap::new(),
                 fetches: vec![],
                 responses,
             },
@@ -1411,6 +1413,7 @@ fn verify_claims_separates_full_observed_partial_and_deadline_straddling_bracket
                 duration_ms: 1,
                 drift_hash: String::new(),
                 drift_basis: vec![],
+                withheld: std::collections::BTreeMap::new(),
                 fetches: vec![],
                 responses,
             },

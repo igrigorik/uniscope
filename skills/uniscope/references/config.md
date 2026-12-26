@@ -8,6 +8,7 @@
 |---|---|---|
 | Save controller URL, TLS mode, platform or default site | [`[controller]`](#controller--default-connection-settings) | Defaults for `collect`, `doctor --controller` and multi-site logs (never stores API keys) |
 | Change default local retention horizons for `uniscope prune` | [`[retention]`](#retention--local-log-retention-defaults) | Defaults (`365d`) when `--older-than` is omitted; `collect` never deletes |
+| Scrub extra sensitive or privacy-relevant fields before storage | [`[capture]`](#capture--extra-fields-scrubbed-before-storage) | Additive field or `<surface>[*].<path>` globs under `scrub`; run `uniscope migrate` to purge existing files |
 | Stop a known, deliberate condition on one device (or one rule on it) from counting as a warning | [`[[context]]`](#context--what-you-know-that-the-controller-cannot) | `accepted = true` (optionally scoped by `rule = "..."`). Findings still print; they stop driving the exit code |
 | Stop a field that churns from showing in `diff` | [`[[quiet]]`](#quiet--what-you-dont-want-to-hear-about) | A mute on the change's address, with an expiry date |
 | Change the value at which a rule fires | [`[thresholds]`](#thresholds--what-counts-as-bad) | The finding names the key and the value in force |
@@ -134,6 +135,24 @@ An unlisted nested field is configuration, same as at the top level: a new vendo
 
 Two things to know about `also_config`/`also_telemetry` with nested paths. They match shipped patterns by **exact string**, so `also_config = ["port_table[*].rx_bytes"]` works and `also_config = ["port_table[5].rx_bytes"]` is a silent no-op — copy the pattern from `config/default.toml`, not the index from a report line. And `also_telemetry = ["port_table"]` excludes the whole table, if you would rather have the quiet.
 
+## `[capture]` — extra fields scrubbed before storage
+
+Built-in capture scrubbing always strips known credential fields (`x_*` secrets, passwords, passphrases, PSKs, tokens, PINs, qualified `*_key` secrets, inline VPN config blobs, and PEM/WireGuard/URL-credential/JWT secret shapes) before snapshots or events reach disk, recording withheld path names in each snapshot's `withheld` summary.
+
+Use `[capture]` when you want additional fields stripped before local storage — either for local privacy (such as ISP or SNMP contact strings) or to drop a newly introduced vendor field immediately:
+
+```toml
+[capture]
+scrub = [
+  "stat_health[*].isp_name",
+  "stat_device[*].snmp_*",
+]
+```
+
+Patterns may be bare field globs (`"snmp_*"`, matched at any depth) or surface-qualified path globs (`"<surface>[*].<path>"`, validated against known surfaces at load). Rules are strictly additive over built-in credential scrubbing and reject patterns that match structural row-join or identity keys (`_id`, `mac`, `port_idx`, `key`, `name`, `timestamp`).
+
+Adding a pattern hides matching fields from `diff`, `history`, and `predict` immediately on read, and `uniscope doctor` warns until you run `uniscope migrate` (preview first with `uniscope migrate --dry-run`) to purge those fields from historical files on disk.
+
 ## `[output]` — values withheld from `diff` and `history`
 
 ```toml
@@ -142,9 +161,9 @@ redact = ["x_*", "*key*", "*token*", "*secret*", "*password*", "*passphrase*", "
 opaque_min_len = 48
 ```
 
-The **change** to a secret field is always reported; only the value is withheld. A key rotation is real signal and stays visible as an event.
+Built-in `[capture]` scrubbing strips known credentials before storage, so stripped credentials leave no snapshot value change in `diff` or `history`. `[output]` is the independent report-time backstop for anything that remains on disk (such as non-credential `*key*` fields like `wireguard_public_key`, custom `[output].redact` patterns, or an unfamiliar field carrying a long opaque token): for those fields, the **change** is reported while the value is withheld.
 
-This section governs the values `diff` and `history` print, in their human and JSON output. It does not redact what other commands print: `inspect wlans` leaves secrets out by construction, and `check`, `inspect` and `series` print names, MAC addresses and readings as the controller gave them.
+This section governs the values `diff` and `history` print, in their human and JSON output (`uniscope doctor` also checks stored config projections against `opaque_min_len` as a canary for unfamiliar opaque tokens). It does not redact what other commands print: `inspect wlans` leaves secrets out by construction, and `check`, `inspect` and `series` print names, MAC addresses and readings as the controller gave them.
 
 Two arms, because a list of names cannot survive a vendor field nobody has seen yet:
 

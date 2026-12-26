@@ -101,7 +101,7 @@ pub(crate) fn run(args: DoctorArgs, global: GlobalArgs) -> ExitCode {
     checks.push(cred_check);
 
     // 3. log (strictly read-only; never creates directories)
-    checks.push(check_log(&effective_global));
+    checks.push(check_log(&effective_global, loaded_ruleset.as_ref()));
 
     // 4. collector: did the most recent `collect` runs succeed? Absent when
     //    no run has been recorded, which the log check already covers.
@@ -274,7 +274,7 @@ fn check_credentials(
     }
 }
 
-fn check_log(global: &GlobalArgs) -> DoctorCheck {
+fn check_log(global: &GlobalArgs, ruleset: Option<&uniscope::ruleset::Ruleset>) -> DoctorCheck {
     let data_dir = match global
         .data_dir
         .clone()
@@ -379,6 +379,57 @@ fn check_log(global: &GlobalArgs) -> DoctorCheck {
         None => match sites.as_slice() {
             [only] => only.clone(),
             many => {
+                // Even with multiple sites, surface any un-migrated, future-schema,
+                // or outdated-scrub site rather than hiding it behind a generic note.
+                if let Some(rs) = ruleset {
+                    let mut failing = Vec::new();
+                    let mut outdated = Vec::new();
+                    for s in many {
+                        let sdir = sites_dir.join(s);
+                        match uniscope::log::inspect_site_store_state(&sdir, rs) {
+                            uniscope::log::SiteStoreState::RequiresMigrate { reason } => {
+                                failing.push(format!("{s}: {reason}"));
+                            }
+                            uniscope::log::SiteStoreState::FromTheFuture { found, supported } => {
+                                failing.push(format!(
+                                    "{s}: store uses schema {found} (supported: {supported})"
+                                ));
+                            }
+                            uniscope::log::SiteStoreState::ScrubOutdated { stamp, .. } => {
+                                outdated.push(format!("{s} ({})", stamp.scrub_fingerprint));
+                            }
+                            _ => {}
+                        }
+                    }
+                    if !failing.is_empty() {
+                        return DoctorCheck {
+                            name: "log",
+                            status: "fail",
+                            summary: failing.join("; "),
+                            details: Some(json!({
+                                "data_dir": data_dir.display().to_string(),
+                                "sites": many,
+                            })),
+                        };
+                    }
+                    if !outdated.is_empty() {
+                        return DoctorCheck {
+                            name: "log",
+                            status: "warn",
+                            summary: format!(
+                                "multiple logged sites ({}); scrub policy outdated on [{}] — \
+                                 run `uniscope migrate` (or pass --site to inspect one)",
+                                many.join(", "),
+                                outdated.join(", ")
+                            ),
+                            details: Some(json!({
+                                "data_dir": data_dir.display().to_string(),
+                                "sites": many,
+                                "scrub_outdated_sites": outdated,
+                            })),
+                        };
+                    }
+                }
                 return DoctorCheck {
                     name: "log",
                     status: "warn",
@@ -395,7 +446,7 @@ fn check_log(global: &GlobalArgs) -> DoctorCheck {
         },
     };
 
-    inspect_site_log(&data_dir, &site, &sites)
+    inspect_site_log(&data_dir, &site, &sites, ruleset)
 }
 
 /// How many of the most recent runs the collector check looks at.
@@ -597,7 +648,38 @@ struct FailingMode<'a> {
     last_error: Option<&'a str>,
 }
 
-fn inspect_site_log(data_dir: &Path, site: &str, all_sites: &[String]) -> DoctorCheck {
+fn inspect_site_log(
+    data_dir: &Path,
+    site: &str,
+    all_sites: &[String],
+    ruleset: Option<&uniscope::ruleset::Ruleset>,
+) -> DoctorCheck {
+    let default_rules;
+    let active_rules = match ruleset {
+        Some(rs) => rs,
+        None => {
+            default_rules =
+                uniscope::ruleset::Ruleset::embedded().expect("embedded default ruleset parses");
+            &default_rules
+        }
+    };
+    let site_dir = data_dir.join("sites").join(site);
+    let _shared_lock = match uniscope::log::SiteLock::acquire_shared_if_exists(&site_dir) {
+        Ok(lock) => lock,
+        Err(e) => {
+            return DoctorCheck {
+                name: "log",
+                status: "fail",
+                summary: format!("site {site}: acquiring shared site lock: {e}"),
+                details: Some(json!({
+                    "data_dir": data_dir.display().to_string(),
+                    "site": site,
+                    "sites": all_sites,
+                })),
+            };
+        }
+    };
+    let store_state = uniscope::log::inspect_site_store_state(&site_dir, active_rules);
     let store = match SnapshotStore::open_readonly(data_dir, site) {
         Ok(s) => s,
         Err(e) => {
@@ -681,7 +763,91 @@ fn inspect_site_log(data_dir: &Path, site: &str, all_sites: &[String]) -> Doctor
         }
     };
 
+    match store_state {
+        uniscope::log::SiteStoreState::FromTheFuture { found, supported } => {
+            return DoctorCheck {
+                name: "log",
+                status: "fail",
+                summary: format!(
+                    "site {site}: store uses schema {found} (newer than supported {supported}); \
+                     upgrade uniscope"
+                ),
+                details: Some(json!({
+                    "data_dir": data_dir.display().to_string(),
+                    "site": site,
+                    "sites": all_sites,
+                    "store_schema": found,
+                    "supported_schema": supported,
+                })),
+            };
+        }
+        uniscope::log::SiteStoreState::RequiresMigrate { reason } => {
+            return DoctorCheck {
+                name: "log",
+                status: "fail",
+                summary: format!(
+                    "site {site}: {reason} ({snapshot_count} snapshot(s), {events_desc})"
+                ),
+                details: Some(json!({
+                    "data_dir": data_dir.display().to_string(),
+                    "site": site,
+                    "sites": all_sites,
+                    "requires_migrate": true,
+                    "snapshots": snapshot_count,
+                    "anomalies": anomaly_count,
+                    "events_cursor_present": cursor_present,
+                    "events_cursor_synced_utc": cursor_synced_utc,
+                    "events_oldest_utc": events_oldest_utc,
+                    "events_newest_utc": events_newest_utc,
+                    "events_gaps": events_gaps,
+                    "events_anomalies": events_anomalies,
+                    "events_error": events_error,
+                })),
+            };
+        }
+        uniscope::log::SiteStoreState::Empty
+        | uniscope::log::SiteStoreState::Current(_)
+        | uniscope::log::SiteStoreState::ScrubOutdated { .. } => {}
+    }
+
+    let scrub_outdated_note = match &store_state {
+        uniscope::log::SiteStoreState::ScrubOutdated {
+            stamp,
+            current_scrub_fingerprint,
+        } => Some(format!(
+            "store scrub policy {} predates active {current_scrub_fingerprint} — \
+             run `uniscope migrate` to purge newly matched fields from disk",
+            stamp.scrub_fingerprint
+        )),
+        _ => None,
+    };
+
     if snapshot_count == 0 {
+        if let Some(note) = scrub_outdated_note {
+            return DoctorCheck {
+                name: "log",
+                status: "warn",
+                summary: format!(
+                    "site {site}: 0 snapshots collected yet ({anomaly_count} snapshot anomaly(s), \
+                     {events_desc}); {note}"
+                ),
+                details: Some(json!({
+                    "data_dir": data_dir.display().to_string(),
+                    "site": site,
+                    "sites": all_sites,
+                    "snapshots": 0,
+                    "anomalies": anomaly_count,
+                    "scrub_outdated": true,
+                    "events_cursor_present": cursor_present,
+                    "events_cursor_synced_utc": cursor_synced_utc,
+                    "events_oldest_utc": events_oldest_utc,
+                    "events_newest_utc": events_newest_utc,
+                    "events_gaps": events_gaps,
+                    "events_anomalies": events_anomalies,
+                    "events_error": events_error,
+                })),
+            };
+        }
         return DoctorCheck {
             name: "log",
             status: "warn",
@@ -720,17 +886,50 @@ fn inspect_site_log(data_dir: &Path, site: &str, all_sites: &[String]) -> Doctor
                 .or(newest_stamp.as_deref())
                 .unwrap_or("unknown");
 
-            let status = if anomaly_count > 0 || feed_warn {
+            let canary_hits: Vec<String> = newest
+                .latest
+                .as_ref()
+                .map(|(_, s)| {
+                    // Inspect what is physically stored on disk under `active_rules`
+                    // classification (including user `also_telemetry`/`also_config`
+                    // overlays) WITHOUT re-running `[capture]` scrub filtering.
+                    let disk_proj =
+                        uniscope::log::config_projection_unscrubbed(&s.responses, active_rules);
+                    uniscope::scrub::find_opaque_canary_hits(&disk_proj, active_rules)
+                        .into_iter()
+                        .map(|(surf, p)| format!("{surf}[*].{p}"))
+                        .collect()
+                })
+                .unwrap_or_default();
+
+            let mut extra_notes = Vec::new();
+            if let Some(note) = &scrub_outdated_note {
+                extra_notes.push(note.clone());
+            }
+            if !canary_hits.is_empty() {
+                extra_notes.push(format!(
+                    "opaque token-shaped value(s) in stored config ({}) — add to \
+                     [capture].scrub and run `uniscope migrate` if secret",
+                    canary_hits.join(", ")
+                ));
+            }
+
+            let status = if anomaly_count > 0 || feed_warn || !extra_notes.is_empty() {
                 "warn"
             } else {
                 "ok"
+            };
+            let suffix = if extra_notes.is_empty() {
+                String::new()
+            } else {
+                format!("; {}", extra_notes.join("; "))
             };
             DoctorCheck {
                 name: "log",
                 status,
                 summary: format!(
                     "site {site}: {snapshot_count} snapshot(s), newest {newest_display} \
-                     ({anomaly_count} snapshot anomaly(s), {events_desc})"
+                     ({anomaly_count} snapshot anomaly(s), {events_desc}){suffix}"
                 ),
                 details: Some(json!({
                     "data_dir": data_dir.display().to_string(),
@@ -740,6 +939,8 @@ fn inspect_site_log(data_dir: &Path, site: &str, all_sites: &[String]) -> Doctor
                     "newest_stamp": newest_stamp,
                     "newest_utc": newest_utc,
                     "anomalies": anomaly_count,
+                    "scrub_outdated": scrub_outdated_note.is_some(),
+                    "canary_opaque_paths": canary_hits,
                     "events_cursor_present": cursor_present,
                     "events_cursor_synced_utc": cursor_synced_utc,
                     "events_oldest_utc": events_oldest_utc,

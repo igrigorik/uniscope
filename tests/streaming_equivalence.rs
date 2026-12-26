@@ -44,6 +44,7 @@ fn make_snapshot(
         duration_ms: 42,
         drift_hash: drift_hash(&proj),
         drift_basis: drift_basis(&rs),
+        withheld: std::collections::BTreeMap::new(),
         fetches: Vec::new(),
         responses,
     }

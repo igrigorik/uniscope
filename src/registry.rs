@@ -211,6 +211,27 @@ impl Endpoint {
         }
     }
 
+    /// Every registered endpoint identifier.
+    pub fn all_names() -> &'static [&'static str] {
+        &[
+            "self_sites",
+            "stat_device",
+            "stat_sta",
+            "stat_health",
+            "stat_rogueap",
+            "rest_wlanconf",
+            "rest_networkconf",
+            "get_setting",
+            "stat_sysinfo",
+            "report_hourly_ap",
+            "report_hourly_user",
+            "system_log_all",
+            "system_log_admin_activity",
+            "system_log_device_alert",
+            "system_log_client_connection",
+        ]
+    }
+
     /// Whether a JSON body is required (and permitted) for this endpoint.
     pub fn wants_body(&self) -> bool {
         self.method() == Method::PostRead

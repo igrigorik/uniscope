@@ -1351,6 +1351,7 @@ fn a_snapshot_missing_planned_surfaces_says_so() {
         duration_ms: 1,
         drift_hash: "0".to_string(),
         drift_basis: uniscope::log::drift_basis(&Ruleset::embedded().unwrap()),
+        withheld: std::collections::BTreeMap::new(),
         fetches: vec![],
         responses: Map::new(),
     };
@@ -2131,6 +2132,7 @@ fn the_rule_catalog_matches_the_rules_that_actually_run() {
         duration_ms: 1,
         drift_hash: "0".to_string(),
         drift_basis: uniscope::log::drift_basis(&rs),
+        withheld: std::collections::BTreeMap::new(),
         fetches: vec![],
         responses: Map::new(),
     };

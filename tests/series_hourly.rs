@@ -47,6 +47,7 @@ fn snap_at(stamp: &str, rows: Value, collected_at_ms: Option<u64>) -> (SnapshotR
             duration_ms: 1,
             drift_hash: drift_hash(&projection),
             drift_basis: drift_basis(&rs),
+            withheld: std::collections::BTreeMap::new(),
             fetches: vec![],
             responses,
         },
@@ -491,6 +492,7 @@ fn snapshots_without_the_surface_are_counted_not_absorbed() {
             duration_ms: 1,
             drift_hash: drift_hash(&projection),
             drift_basis: drift_basis(&rs),
+            withheld: std::collections::BTreeMap::new(),
             fetches: vec![],
             responses: bare,
         },
@@ -2078,6 +2080,7 @@ fn series_cli_and_human_renderer_sanitize_terminal_controls_while_json_stays_raw
         fetches: vec![],
         drift_hash: uniscope::log::drift_hash(&projection),
         drift_basis: uniscope::log::drift_basis(&rules),
+        withheld: std::collections::BTreeMap::new(),
         responses,
     };
     store.append(&snap, &rules).unwrap();
@@ -2186,6 +2189,7 @@ fn series_cli_distinguishes_instant_vs_bucket_refusals_and_honors_config_path() 
         duration_ms: 1,
         drift_hash: uniscope::log::drift_hash(&proj_b),
         drift_basis: uniscope::log::drift_basis(&rs),
+        withheld: std::collections::BTreeMap::new(),
         fetches: vec![],
         responses: responses_b,
     };
@@ -2370,6 +2374,7 @@ fn radio_retry_and_airtime_not_self_specs_i6a_non_finite_and_summary_quantiles()
             duration_ms: 1,
             drift_hash: uniscope::log::drift_hash(&proj),
             drift_basis: uniscope::log::drift_basis(&rs),
+            withheld: std::collections::BTreeMap::new(),
             fetches: vec![],
             responses,
         };

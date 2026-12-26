@@ -7,8 +7,7 @@ use std::time::Duration;
 use serde::Serialize;
 use uniscope::collect::{collect_snapshot_for_site, resolve_site};
 use uniscope::events::{
-    CollectorRun, EventStore, SyncReport, append_collector_run, backfill_category,
-    backfill_endpoints, sync_client_connection, sync_events, sync_plan,
+    CollectorRun, EventStore, SyncReport, append_collector_run, backfill_endpoints, sync_plan,
 };
 use uniscope::transport::{ControllerAccess, ReadOnlySession, TlsPolicy, controller_base_url};
 use uniscope::types::{Mac, now_unix_millis};
@@ -123,8 +122,12 @@ fn record_run(site_dir: &Path, mode: &str, ok: bool, error: Option<String>) {
         ts_ms: now_unix_millis(),
         mode: mode.to_string(),
         ok,
-        // `check` and `doctor` quote this text back, so the key stays out.
-        error: error.map(|e| super::without_api_key(&e)),
+        // `check` and `doctor` quote this text back: strip both the active API
+        // key and any Layer-3 secret shapes (PEM, URL userinfo, JWTs).
+        error: error.map(|e| {
+            let no_key = super::without_api_key(&e);
+            uniscope::scrub::scrub_free_text(&no_key).unwrap_or(no_key)
+        }),
     };
     if let Err(e) = append_collector_run(site_dir, &run) {
         diag!("note: could not append collector_runs.jsonl: {e}");
@@ -360,6 +363,47 @@ pub(crate) fn run(args: CollectArgs, global: GlobalArgs) -> ExitCode {
         return ExitCode::FAILURE;
     }
 
+    let site_dir = data_dir.join("sites").join(site.as_str());
+    match uniscope::log::inspect_site_store_state(&site_dir, &ruleset) {
+        uniscope::log::SiteStoreState::FromTheFuture { found, supported } => {
+            let msg = format!(
+                "site {} uses store schema {found}, which is newer than supported {supported}; \
+                 upgrade uniscope before collecting into this store",
+                site.as_str()
+            );
+            diag!("uniscope: {msg}");
+            if args.json
+                && let Err(re) = emit_collect_json(&CollectJsonReport {
+                    schema: COLLECT_JSON_SCHEMA,
+                    ok: false,
+                    site: Some(site.as_str().to_string()),
+                    mode,
+                    tls: tls_label,
+                    ruleset_fingerprint: ruleset_fp,
+                    snapshot: None,
+                    events: None,
+                    field_detail: Vec::new(),
+                    client_events: None,
+                    errors: vec![msg],
+                })
+            {
+                diag!("uniscope: {re}");
+                return ExitCode::from(2);
+            }
+            return ExitCode::from(2);
+        }
+        uniscope::log::SiteStoreState::RequiresMigrate { reason } => {
+            diag!(
+                "warning: site {}: {reason} (collecting clean schema {} artifacts in the meantime)",
+                site.as_str(),
+                uniscope::log::SCHEMA
+            );
+        }
+        uniscope::log::SiteStoreState::Empty
+        | uniscope::log::SiteStoreState::Current(_)
+        | uniscope::log::SiteStoreState::ScrubOutdated { .. } => {}
+    }
+
     let mut errors: Vec<String> = Vec::new();
     let mut snapshot_json: Option<SnapshotJsonSummary> = None;
     let mut events_json: Option<SyncJsonSummary> = None;
@@ -432,7 +476,13 @@ pub(crate) fn run(args: CollectArgs, global: GlobalArgs) -> ExitCode {
     if plan.all_feed
         && let Some(store) = event_store.as_ref()
     {
-        match sync_events(&session, &site, store, now_unix_millis()) {
+        match uniscope::events::sync_events_with_ruleset(
+            &session,
+            &site,
+            store,
+            now_unix_millis(),
+            &ruleset,
+        ) {
             Ok(report) => {
                 if args.json {
                     events_json = Some(SyncJsonSummary::from(&report));
@@ -473,7 +523,14 @@ pub(crate) fn run(args: CollectArgs, global: GlobalArgs) -> ExitCode {
         // field diffs that give a change its actor, device-alert is the
         // AttributedToDevice source.
         for endpoint in backfill_endpoints() {
-            match backfill_category(&session, &site, store, &endpoint, now_unix_millis()) {
+            match uniscope::events::backfill_category_with_ruleset(
+                &session,
+                &site,
+                store,
+                &endpoint,
+                now_unix_millis(),
+                &ruleset,
+            ) {
                 Ok(report) => {
                     if args.json {
                         field_detail_json.push(FieldDetailJsonSummary {
@@ -515,7 +572,14 @@ pub(crate) fn run(args: CollectArgs, global: GlobalArgs) -> ExitCode {
     if let Some(mac) = client_events_mac
         && let Some(store) = event_store.as_ref()
     {
-        match sync_client_connection(&session, &site, store, &mac, now_unix_millis()) {
+        match uniscope::events::sync_client_connection_with_ruleset(
+            &session,
+            &site,
+            store,
+            &mac,
+            now_unix_millis(),
+            &ruleset,
+        ) {
             Ok(report) => {
                 if args.json {
                     client_events_json = Some(ClientEventsJsonSummary {
@@ -539,7 +603,6 @@ pub(crate) fn run(args: CollectArgs, global: GlobalArgs) -> ExitCode {
         }
     }
 
-    let site_dir = data_dir.join("sites").join(site.as_str());
     let ok = errors.is_empty();
     let error_summary = if ok { None } else { Some(errors.join("; ")) };
     record_run(&site_dir, &mode, ok, error_summary);

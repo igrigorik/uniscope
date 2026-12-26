@@ -21,6 +21,7 @@ The transcripts on this page are generated. [`tests/doc_transcripts.rs`](https:/
 | `config` | Where does `config.toml` live, and what are its defaults? (`init` writes a starter) | the embedded default ruleset |
 | `skills` | Which skill pages ship in this binary? (`add` installs, `show` prints) | the embedded skill bundle |
 | `doctor` | Is the tool itself healthy? | the ruleset, credentials, the log, the record of runs |
+| `migrate` | Bring local store schema and `[capture]` scrub rules up to date (`--dry-run` previews) | snapshots, event streams/archives, collector runs |
 | `prune` | What local snapshots and closed event archives are past retention? (`--apply` deletes) | snapshots, monthly event archives, the ledger |
 
 `collect` and `doctor --controller` are the only commands that contact the controller. (`doctor` also does so when `UNIFI_CONTROLLER` is set in its environment.) `--data-dir` and `--site` are accepted before or after any subcommand.
@@ -39,7 +40,7 @@ The transcripts on this page are generated. [`tests/doc_transcripts.rs`](https:/
 
 ```console
 $ uniscope inspect radios
-snapshot 2026-09-01T05-00-00Z  ·  8205b5e03864  ·  site default  ·  view: radios
+snapshot 2026-09-01T05-00-00Z  ·  b3538dcd3aea  ·  site default  ·  view: radios
 DEVICE      MAC                RADIO  BAND  CFG_CH  OP_CH  BW  TX_DBM  CU%  OTHER%  STA
 Hallway AP  aa:bb:cc:dd:ee:02  wifi1  na    auto    149    80  26      10   6       0
 Hallway AP  aa:bb:cc:dd:ee:02  wifi0  ng    1       1      40  22      34   24      1
@@ -47,7 +48,7 @@ Office AP   aa:bb:cc:dd:ee:01  wifi1  na    44      44     80  22      12   5   
 Office AP   aa:bb:cc:dd:ee:01  wifi0  ng    6       6      20  15      18   8       1
 
 $ uniscope inspect wlans
-snapshot 2026-09-01T05-00-00Z  ·  8205b5e03864  ·  site default  ·  view: wlans
+snapshot 2026-09-01T05-00-00Z  ·  b3538dcd3aea  ·  site default  ·  view: wlans
 NAME          ON   BANDS  BTM  RRM  FT   PMF       WPA   DTIM(2/5)  ROAM_ASST
 example-wifi  yes  2g,5g  yes  no   yes  disabled  wpa2  1/3        na:-75
 ```
@@ -91,7 +92,7 @@ not evaluated on this log (7 of 36): capacity.radio_tx_retry_sustained,
   throughput.client_tx_retry_sustained, ap_health.cpu_elevated_above_baseline,
   ap_health.device_temperature_elevated, ap_health.vap_anomalies_persistent
   — the usable input each needs was absent or insufficient. See the INDET reasons; NOT the same as checked-and-clean.
-snapshot 2026-09-01T05-00-00Z  ·  8205b5e03864
+snapshot 2026-09-01T05-00-00Z  ·  b3538dcd3aea
 15 finding(s)  ·  9 indeterminate  ·  4 at warn or above
 (11 info finding(s) hidden by --severity warn)
 
@@ -303,7 +304,7 @@ uniscope history "stat_device[*].radio_table[*].channel"     # filter by address
 ```console
 $ uniscope history
 4 snapshots · 2026-09-01T02:00:00Z .. 2026-09-01T05:00:00Z · median gap 60m · longest gap 60m
-watched 153 addresses · 2 moved
+watched 152 addresses · 2 moved
 
 stat_device[Office AP].radio_table[wifi0].channel  (aa:bb:cc:dd:ee:01)  11 → 6  within 1h00m ending 2026-09-01T03:00:00Z  (held 1 sample(s), span unobservable from one sample)
 stat_device[Hallway AP].radio_table[wifi0].ht  (aa:bb:cc:dd:ee:02)  20 → 40  within 1h00m ending 2026-09-01T05:00:00Z  (held 3 sample(s), 2h00m)
@@ -442,11 +443,13 @@ A confirmed prediction shows that the metric did what was recorded in advance. I
 
 ## Machine output
 
-`collect`, `check`, `diff`, `history`, `inspect`, `series`, `predict`, `grade`, `doctor`, `prune`, `skills list` and `skills add` take `--json` (`series --json` emits the subject summary table without `--subject` or one series with it; catalog/explainer flags `--list-metrics`, `--list-rules`, and `--explain` are text-only). JSON output is not escaped for terminals and can contain hostnames, MAC addresses and free text from the controller or ledger.
+`collect`, `check`, `diff`, `history`, `inspect`, `series`, `predict`, `grade`, `doctor`, `migrate`, `prune`, `skills list` and `skills add` take `--json` (`series --json` emits the subject summary table without `--subject` or one series with it; catalog/explainer flags `--list-metrics`, `--list-rules`, and `--explain` are text-only). JSON output is not escaped for terminals and can contain hostnames, MAC addresses and free text from the controller or ledger.
 
-## `config`, `prune` and `skills`
+## `config`, `migrate`, `prune` and `skills`
 
 `uniscope config init --controller https://192.168.1.1` writes a starter `config.toml` (refusing to overwrite unless `--force` is passed), `uniscope config path` prints the resolved config file path, and `uniscope config defaults` prints the embedded `config/default.toml`. See [`config.md`](config.md).
+
+`uniscope migrate` upgrades local site stores across `SCHEMA` cutovers and purges fields matched by updated `[capture].scrub` rules across snapshots, event streams, monthly archives, and `collector_runs.jsonl` while preserving `ledger.jsonl` (`--dry-run` previews without modifying files). See [`operations.md`](operations.md#store-upgrades-and-migrate).
 
 `uniscope prune` previews local snapshots and closed monthly event archives (`events/archive/YYYY-MM.jsonl.zst`) older than `[retention]` (`365d` by default) or `--older-than <DURATION>`, and deletes them only when `--apply` is passed. See [`operations.md`](operations.md#retention-and-prune).
 

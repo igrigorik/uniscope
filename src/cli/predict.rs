@@ -240,6 +240,26 @@ pub(crate) fn run(args: PredictArgs, global: GlobalArgs) -> ExitCode {
                          `--claim-*` and grade on `--expect-*`."
                     );
                 } else if surfaces.contains(&surface) {
+                    let withheld_paths: Vec<&str> = unknown
+                        .iter()
+                        .map(String::as_str)
+                        .filter(|u| {
+                            uniscope::scrub::is_path_withheld_in_snapshot(
+                                &surface,
+                                u,
+                                &snapshot.withheld,
+                                &ruleset,
+                            ) || uniscope::scrub::is_vendor_path_scrubbed(&surface, u, &ruleset)
+                        })
+                        .collect();
+                    if !withheld_paths.is_empty() {
+                        diag!(
+                            "  {} on {surface:?} is withheld at capture by [capture] policy \
+                             (credentials and scrubbed fields are not stored in snapshots and \
+                             cannot be claimed).",
+                            withheld_paths.join(", ")
+                        );
+                    }
                     let excluded_paths: Vec<&str> = unknown
                         .iter()
                         .map(String::as_str)
