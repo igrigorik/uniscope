@@ -7,7 +7,7 @@ How the log gets built and how to tell when it has stopped. What the other comma
 ```console
 $ uniscope doctor
 uniscope doctor (v1.0.0)
-  [OK]   config       a92d34a7ef6a (embedded default)
+  [OK]   config       546313d6a6ce (embedded default)
   [OK]   credentials  available (env, profile=default)
   [OK]   log          site default: 4 snapshot(s), newest 2026-09-01T05-00-00Z (0 snapshot anomaly(s), stored all events: 2026-08-31T20-15-00Z .. 2026-09-01T03-30-00Z, 0 gap(s), last polled: 2026-09-01T05-15-00Z)
   [OK]   collector    site default: last run ok at 2026-09-01T05:15:00Z (events); none of the last 17 run(s) failed
@@ -38,7 +38,7 @@ uniscope collect --controller https://192.168.1.1 --snapshot --events
 | `--backfill` | Only those detailed records. `--events` already includes them |
 | `--client-events <MAC>` | One client's connection and roaming log, on demand |
 
-`collect` needs a UniFi API key, and a viewer-role key is enough. It is read from the `UNIFI_API_KEY` environment variable, or on macOS from the Keychain entry `unifly` with account `<profile>/api-key` (the default profile is `default`; if `unifly` holds an admin key under `default`, store a viewer-role key under a separate `--profile viewer` or `UNIFI_API_KEY` so unattended collection stays least-privilege). Controller URL, platform, timeout, profile, TLS mode and default site can be saved once under `[controller]` in `config.toml` (`uniscope config init --controller https://192.168.1.1`); CLI flags and `UNIFI_CONTROLLER` override them, and `[controller].tls_insecure = true` applies only when using `[controller].url`.
+`collect` needs a UniFi API key, read from `UNIFI_API_KEY` or on macOS from the Keychain entry `unifly` with account `<profile>/api-key` (default profile `default`). On UniFi OS, API keys inherit their creator's role and `View Only` accounts cannot open the Integrations UI to mint keys, so protect the key according to the role of the account that minted it. Controller URL, platform, timeout, profile, TLS mode and default site can be saved once under `[controller]` in `config.toml` (`uniscope config init --controller https://192.168.1.1`); CLI flags and `UNIFI_CONTROLLER` override them, and `[controller].tls_insecure = true` applies only when using `[controller].url`.
 
 `https://` is required unless `--allow-insecure-http` is given. Certificates are verified unless `--tls-insecure` is given (or `[controller].tls_insecure = true` is set for `[controller].url`); most consoles ship a self-signed certificate, so that setting is common, and it means anyone who can intercept the connection can read the key. `--platform classic` supports the self-hosted controller path layout (fixture-tested; primary target is UniFi OS `10.1+`).
 
@@ -90,11 +90,25 @@ When `collect` fails on macOS with `No route to host`, it prints a hint naming t
 
 ## What is on disk
 
-Under the data directory, each site has its own directory holding compressed snapshots, the event log, the prediction ledger and the record of collection runs. On Unix a site's directory and everything in it is created readable by its owner only. The store is not encrypted.
+Under the data directory, each site has its own directory holding compressed snapshots, the event log, the prediction ledger, `store.json` (schema and scrub-policy stamp), and the record of collection runs. On Unix a site's directory and everything in it is created readable by its owner only. The store is not encrypted.
 
-Snapshots hold what the controller returned, which includes Wi-Fi passphrases, device keys and MAC addresses. Do not share the snapshot archives. Reports are safer, and still worth reading before you publish one: redaction in `diff` and `history` works from field names and value shapes, and can miss a short secret under an unexpected name.
+Capture scrubbing strips known credential fields (`x_passphrase`, device adoption/mesh keys, VPN private configs, plus `[capture].scrub` patterns) before writing to disk, while keeping RF telemetry and configuration structure intact. Even scrubbed captures contain MAC addresses, SSIDs, hostnames, IPs, and any unfamiliar vendor field not matched by `[capture]`. Never share raw store archives, and review reports before publishing.
 
-The log is append-only by convention, not by enforcement. Read it with the commands; do not open the archives by hand.
+Read the store with the commands rather than opening archives by hand; only explicit `uniscope migrate` and `uniscope prune --apply` rewrite or remove existing store artifacts.
+
+### Store upgrades and `migrate`
+
+Keep `uniscope` updated and run `uniscope doctor` after upgrading or editing `[capture].scrub` in `config.toml`:
+
+- Scheduled `collect` jobs keep recording clean artifacts under the current schema so unattended upgrades never drop RF history.
+- On a breaking schema upgrade, `uniscope doctor` reports `[FAIL]` and read verbs refuse until you run `uniscope migrate`. On a `[capture].scrub` or minor scrub-policy update, projection-based commands (`diff`, `history`, `predict`) hide newly matched fields immediately while `doctor` reports `[WARN]` until `migrate` purges historical bytes from disk.
+
+```sh
+uniscope migrate --dry-run          # preview rewrites and withheld paths without modifying files
+uniscope migrate                    # upgrade and scrub all sites under --data-dir under site lock
+```
+
+`migrate` stages and verifies every rewritten snapshot and `.jsonl.zst` event archive before swapping under the site lock, preserving `ledger.jsonl` predictions and sync cursors. Filesystem snapshots (APFS/ZFS), Time Machine, and external backups retain prior bytes; rotate any credential that may have been captured in older copies.
 
 ### Retention and `prune`
 

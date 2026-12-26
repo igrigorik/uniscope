@@ -345,6 +345,10 @@ pub fn assemble_snapshot(
     // of the four changes in the window that surfaced the MIGRATION finding,
     // with no cause visible anywhere in the log. A version in the header lets
     // `diff` say so.
+    let withheld = crate::scrub::scrub_snapshot_responses(&mut responses, ruleset);
+
+    // Derive the controller version AFTER scrubbing `responses` so an operator
+    // omitting `stat_sysinfo[*].version` never leaks it into the header/index.
     let controller = ControllerInfo {
         version: crate::fields::controller_version(&responses),
         ..controller
@@ -359,6 +363,7 @@ pub fn assemble_snapshot(
         duration_ms,
         drift_hash: drift_hash(&projection),
         drift_basis: drift_basis(ruleset),
+        withheld,
         fetches,
         responses,
     }

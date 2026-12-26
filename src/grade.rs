@@ -352,9 +352,62 @@ pub fn verify_claims(
     history: Option<&crate::history::History>,
     clocked_snapshots: usize,
 ) {
+    let default_rules =
+        crate::ruleset::Ruleset::embedded().expect("embedded default ruleset parses");
+    verify_claims_with_ruleset(graded, history, clocked_snapshots, &default_rules);
+}
+
+/// Ruleset-aware claim verification so any legacy ledger claim naming a field
+/// now withheld at capture by `[capture]` scrub rules reports `Uncheckable` rather than
+/// `NotObserved`.
+pub fn verify_claims_with_ruleset(
+    graded: &mut [Graded],
+    history: Option<&crate::history::History>,
+    clocked_snapshots: usize,
+    ruleset: &crate::ruleset::Ruleset,
+) {
+    verify_claims_with_withheld(graded, history, clocked_snapshots, ruleset, None);
+}
+
+/// Ruleset- and snapshot-`withheld`-aware claim verification.
+///
+/// `snapshot_withheld` is `Some(&map)` when snapshot `withheld` metadata was
+/// collected across the loaded corpus (where an empty `map` means *nothing* was
+/// withheld, so retained boolean flags such as `x_aes_gcm` stay checkable!) and
+/// `None` when called without snapshot metadata.
+pub fn verify_claims_with_withheld(
+    graded: &mut [Graded],
+    history: Option<&crate::history::History>,
+    clocked_snapshots: usize,
+    ruleset: &crate::ruleset::Ruleset,
+    snapshot_withheld: Option<&std::collections::BTreeMap<String, Vec<String>>>,
+) {
     for g in graded {
         if g.covers.is_empty() {
             g.claim_verification = ClaimVerification::NotApplicable;
+            continue;
+        }
+        let withheld_claims: Vec<String> = g
+            .covers
+            .iter()
+            .filter(|c| match snapshot_withheld {
+                Some(withheld_map) => crate::scrub::is_path_withheld_in_snapshot(
+                    &c.surface,
+                    &c.path,
+                    withheld_map,
+                    ruleset,
+                ),
+                None => crate::scrub::is_vendor_path_scrubbed(&c.surface, &c.path, ruleset),
+            })
+            .map(|c| format!("{}:{}", c.surface, c.path))
+            .collect();
+        if !withheld_claims.is_empty() {
+            g.claim_verification = ClaimVerification::Uncheckable {
+                reason: format!(
+                    "claimed path(s) withheld at capture by [capture] scrub policy ({})",
+                    withheld_claims.join(", ")
+                ),
+            };
             continue;
         }
         let Some(hist) = history.filter(|_| clocked_snapshots >= 2) else {

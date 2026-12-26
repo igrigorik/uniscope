@@ -31,7 +31,7 @@ How `uniscope` is put together, and the rules its code is held to. Code comments
 Data flows up; trust flows down. The raw log is the most trusted layer and judgment the least.
 
 - **Network:** `collect` reads the controller. `doctor` (only when `--controller` or `UNIFI_CONTROLLER` is set) makes one read (the site list) to check reachability. Nothing else opens a connection, and no command sends a request that changes controller state.
-- **Local writes:** `collect` appends snapshots, events, `collector_runs.jsonl`, and closed monthly event archives (`events/archive/YYYY-MM.jsonl.zst`); `predict` appends to the ledger (`--dry-run` writes nothing); `prune --apply` removes local snapshots and closed event archives past the retention horizon and refreshes `snapshots/index.json`; `config init` writes a starter `config.toml`; `skills add` installs the bundled skill. `check`, `diff`, `history`, `inspect`, `series`, `grade`, offline `doctor`, `config path|defaults`, `skills list|show`, and bare `prune` (dry run) are read-only functions of the log, config, and embedded bundle.
+- **Local writes:** `collect` appends scrubbed snapshots (`SCHEMA = 6`), events, `collector_runs.jsonl`, and closed monthly event archives (`events/archive/YYYY-MM.jsonl.zst`); `predict` appends to the ledger (`--dry-run` writes nothing); `migrate` reprojects existing snapshots and event streams in a verified staged copy to the current schema and `[capture]` scrub policy (`--dry-run` writes nothing); `prune --apply` removes local snapshots and closed event archives past the retention horizon and refreshes `snapshots/index.json`; `config init` writes a starter `config.toml`; `skills add` installs the bundled skill. `check`, `diff`, `history`, `inspect`, `series`, `grade`, offline `doctor`, `config path|defaults`, `skills list|show`, `migrate --dry-run`, and bare `prune` (dry run) are read-only functions of the log, config, and embedded bundle.
 - **Scheduling is not in the diagram because it is not ours.** `collect` is one-shot. Cron, launchd, systemd or a person can run it; a missed run widens the bracket around a change, and a change that was made and reverted between two runs is not seen at all.
 
 ## Dependencies
@@ -41,7 +41,7 @@ Nine direct dependencies, no async runtime, no database, no daemon.
 | Crate | Used for |
 |---|---|
 | `ureq`, `rustls`, `http` | Synchronous HTTP/1.1 client, confined to `src/transport.rs`. TLS is rustls (`aws-lc-rs`) against the system trust store (`rustls-platform-verifier`); there is no OpenSSL, HTTP/2, or async runtime in the tree. |
-| `serde`, `serde_json` | The artifact schema, and storage of controller responses as received (key order preserved; `get/setting` is projected first, I21). |
+| `serde`, `serde_json` | The artifact schema, and storage of retained responses (key order preserved; `get/setting` projected per I21 and credentials omitted per I21a). |
 | `toml` | Parse-only ruleset and overlay loader. |
 | `sha2`, `zstd` | Content hashes and snapshot / monthly event-archive compression (standard frames only; legacy decoders and dictionary training disabled). |
 | `clap` | The command line (plain text; ANSI color crates omitted). |
@@ -55,10 +55,11 @@ The API key comes from `UNIFI_API_KEY` or, on macOS, a Keychain entry. It is nev
 | `types` | Units (`Dbm − Dbm = Db`), `Window`, `Site`, `Mac` | Know about HTTP or rules |
 | `fields` | Typed decode of controller JSON into `Option`-valued fields | Fill in an absent value |
 | `registry`, `transport` | The closed list of `(method, path)` reads; the HTTP session, with bounded response bodies and error text that carries the HTTP status and nothing from the body | Admit a write method |
-| `collect` | Site resolution (`I12`), the snapshot fetch plan (injecting discovered AP MACs into `report/hourly.ap`), bounded 4-worker parallel fetching, and `I21` `get/setting` projection | Mutate controller state or bypass `registry` |
-| `log` | The snapshot store (schema 5) with optional surface-filtered loading, site locking, the disposable index, the integrity and drift hashes, the config projection | Interpret |
-| `events` | Cursor-and-gap sync of the event feed, monthly `.jsonl.zst` archive rollover/verification, field-detail sidecars, per-client history, the collector run record | Merge surfaces by id |
-| `ruleset`, `quiet` | The embedded default ruleset and its overlay: classification, `[controller]`, `[retention]`, thresholds, redaction, `[[quiet]]` and rule-scoped `[[context]]` | Ignore an unknown key |
+| `collect` | Site resolution (`I12`), the snapshot fetch plan (injecting discovered AP MACs into `report/hourly.ap`), bounded 4-worker parallel fetching, `I21` `get/setting` projection, and `I21a` capture scrubbing | Mutate controller state or bypass `registry` |
+| `scrub`, `migrate` | Three-layer UniFi credential omission (`x_*`, tokenized secret qualifiers, secret content shapes) plus additive `[capture].scrub` rules (`I21a`); staged idempotent store convergence across snapshots and event streams | Weaken built-in credential rules or strip row-join identity keys |
+| `log` | The snapshot store (schema 6) with optional surface-filtered loading, site-level `store.json` floor stamp, site locking, the disposable index, the integrity and drift hashes, the config projection | Interpret |
+| `events` | Cursor-and-gap sync of the event feed (`I21a` scrubbed), monthly `.jsonl.zst` archive rollover/verification, field-detail sidecars, per-client history, the collector run record | Merge surfaces by id |
+| `ruleset`, `quiet` | The embedded default ruleset and its overlay: classification, `[controller]`, `[retention]`, `[capture]`, thresholds, redaction, `[[quiet]]` and rule-scoped `[[context]]` | Ignore an unknown key |
 | `diff`, `history`, `attribute` | Net difference between two snapshots; every observed transition across the log; attribution to predictions and corroboration against events | Change a snapshot |
 | `series` | The registered metrics, each with its window, vantage, source kind, and quartile summary | Mix instants with vendor buckets |
 | `check` | The rules. Each produces findings with evidence and a falsifier, or says it could not decide | Do I/O or read the clock |
@@ -118,7 +119,7 @@ Numbers are identifiers that code and tests cite. They are not a sequence, and s
 
 ### Data
 
-- **I1 — Immutability.** No code path modifies a stored snapshot in place; whole-artifact removal happens only through explicit `prune --apply` (I31).
+- **I1 — Immutability.** Normal collection and analysis never modify stored artifacts in place; explicit `migrate` (staged, verified replacement swap under site lock) and explicit `prune --apply` (I31) are the only paths that rewrite or remove existing store data.
 - **I2 — Absence is typed at three levels.** A field is `Option<T>`; an endpoint's failure lives in the snapshot's reachability record; and structured absence (a wired client has no signal) is read by rules from context.
 - **I3 — Units are types where confusing them has a cost.** Absolute power is `Dbm`, a ratio is `Db`, and subtracting two `Dbm` gives a `Db`. Other quantities carry their unit in the field name.
 - **I4 — Windows are declared, and "unknown" is a legal window.** A reading says what interval it covers: one instant, a vendor-bucketed span, or unknown. The controller's per-radio airtime and retry share, per-client retry percentage and per-VAP anomaly charts are trailing values over an interval it does not document, and each rule that uses one says so in its evidence. A finding that such a value is high is fixed at Info severity and low confidence when the value is per radio or per VAP. Two things go further. `throughput.client_tx_retry_sustained` reaches Warn on the per-client percentage, on the median of at least eight snapshots. The two channel-overlap rules read per-radio airtime and retry share from the newest snapshot as corroboration: `capacity.own_site_channel_overlap` goes from Info to Warn when both overlapping radios show either value at or above its threshold, and `capacity.neighbor_cci_strong` when the hearing radio does.
@@ -126,7 +127,7 @@ Numbers are identifiers that code and tests cite. They are not a sequence, and s
 - **I6 — Derived values are reproducible from the log.** Snapshots keep the raw inputs.
 - **I6a — Impossible arithmetic yields `None`, never a clamp.** A negative airtime residual is absent, and the finding that wanted it carries the raw inputs.
 - **I7 — Dependence is declared.** Metrics that share inputs are marked as dependent, and a finding built on one names the others it overlaps with.
-- **I8 — The schema is versioned.** Readers refuse a newer schema and keep reading older ones without recomputing their hashes.
+- **I8 — The schema is versioned.** Normal readers require the current `SCHEMA` (6) in `store.json` and each snapshot, refusing both newer schemas and pre-v6 unscrubbed stores (while permitting same-schema `ScrubOutdated` stores with a `doctor` warning); `uniscope migrate` loads historical schemas `1..=6` and reprojects them to the current schema and `[capture]` scrub policy.
 - **I9 — Completeness is data.** Per-endpoint outcome, row count, latency and time are stored inside the snapshot. A snapshot with failed endpoints is valid and says so.
 - **I10 — Zero rows is a recorded fact**, distinct from failure and from health.
 - **I11 — Staleness is stamped.** Where the controller timestamps an observation, that timestamp is kept beside the collection time.
@@ -150,6 +151,7 @@ Numbers are identifiers that code and tests cite. They are not a sequence, and s
 - **I19a — A gap in the event stream is a record.** No rule treats an interval that overlaps a gap as observed.
 - **I20 — Every change has an attribution.** It is attributed to a prediction or to nobody. A third state, attribution to a device-plane event, is defined and not yet produced.
 - **I21 — Secret-dense objects are collected as declared projections.** `get/setting` is reduced to an allow-list before it reaches disk, and the snapshot records that it was.
+- **I21a — Credentials are omitted before persistence, with recorded provenance.** `scrub` omits non-boolean `x_*` fields (excluding public `*_fingerprint` strings), tokenized credential/qualified-key names, known VPN inline configuration blobs (`openvpn_configuration`, `wireguard_*_configuration_file`), and secret content shapes (PEM private keys, WireGuard key assignments, URL `userinfo@`, compact JWTs), plus additive operator `[capture].scrub` patterns, before snapshot hashing or event writing (`SCHEMA = 6`). Structured PPSK/SAE row lists keep their non-secret network/VLAN mappings while omitting `.password`/`.psk` leaves. Each snapshot records deduplicated per-surface omitted paths in `withheld` (T3), while event `updates[]` keep `property_path` and non-secret RF values (`"auto"`, string channel widths) verbatim, omitting only secret `old_value`/`new_value` pairs (`uniscope_value_withheld: true`) so withheld values never upgrade corroboration. `config_projection` re-applies active `[capture]` scrub rules idempotently on read so newly added `[capture].scrub` entries take effect immediately before `uniscope migrate` rewrites historical files.
 - **I22 — Classification is data.** What counts as configuration is declared in the ruleset. On mixed endpoints an unlisted field is treated as configuration, so ignorance costs noise and never silence.
 - **I22a — Classification recurses.** Telemetry patterns name nested paths, and the same failure direction applies at every depth.
 - **I23 — One command syncs every surface a claim depends on.** `collect --events` refreshes the feed and the sidecars attribution reads.

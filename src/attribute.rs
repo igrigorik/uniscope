@@ -560,6 +560,9 @@ fn attribute_one(
     // spelling of the records (backfill carries updates[]; the all feed's
     // MADE_CHANGES rows do not and therefore cannot field-match).
     let corroboration = match find_admin_match(&change, &evidence.admin_activity, window) {
+        AdminMatch::Withheld(reason) => Corroboration::EventsUnavailable {
+            reason: reason.to_string(),
+        },
         AdminMatch::One(event_id, actor, occurred_at_ms) => Corroboration::EventFound {
             event_id,
             actor,
@@ -775,14 +778,52 @@ fn find_admin_match(
                 continue;
             }
         }
-        let Some(updates) = record.get("updates").and_then(Value::as_array) else {
-            continue;
-        };
-        let matches_field = updates.iter().any(|u| {
-            u.get("property_path").and_then(Value::as_str) == Some(change.path.as_str())
-                && values_agree(u.get("old_value"), change.from.as_ref())
-                && values_agree(u.get("new_value"), change.to.as_ref())
-        });
+        let mut matches_field = false;
+        let mut saw_value_withheld_on_path = false;
+        if let Some(updates) = record.get("updates").and_then(Value::as_array) {
+            for u in updates {
+                if u.get("property_path").and_then(Value::as_str) != Some(change.path.as_str()) {
+                    continue;
+                }
+                let val_withheld =
+                    u.get("uniscope_value_withheld").and_then(Value::as_bool) == Some(true);
+                let side_is_unredacted = |side: Option<&Value>| {
+                    side.is_some_and(|v| v.as_str().is_none_or(|s| !s.starts_with("<redacted:")))
+                };
+                if val_withheld
+                    && (side_is_unredacted(change.from.as_ref())
+                        || side_is_unredacted(change.to.as_ref()))
+                {
+                    // Withholding an update's values must never upgrade a
+                    // potentially disagreeing unredacted side into a match.
+                    saw_value_withheld_on_path = true;
+                    continue;
+                }
+                if values_agree(u.get("old_value"), change.from.as_ref())
+                    && values_agree(u.get("new_value"), change.to.as_ref())
+                {
+                    matches_field = true;
+                    break;
+                }
+            }
+        }
+        if saw_value_withheld_on_path && !matches_field {
+            return AdminMatch::Withheld(
+                "admin-activity record for this path had secret value(s) withheld at capture; \
+                 cannot verify value agreement",
+            );
+        }
+        if !matches_field
+            && record
+                .get("uniscope_updates_withheld")
+                .and_then(Value::as_bool)
+                == Some(true)
+        {
+            return AdminMatch::Withheld(
+                "collection withheld malformed or secret-path update(s) in this window; \
+                 cannot establish a unique match or vendor silence",
+            );
+        }
         if matches_field {
             // Controlled API and browser-console writes both recorded
             // meta.actor=API. Prefer the admin name because that literal does
@@ -813,6 +854,7 @@ fn find_admin_match(
 }
 
 enum AdminMatch {
+    Withheld(&'static str),
     None,
     One(String, Option<String>, u64),
     Ambiguous(usize),

@@ -29,7 +29,7 @@
 //! exposes a partial file, and a lost snapshot degrades resolution, never
 //! correctness.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fmt;
 use std::fs;
 use std::io::Write;
@@ -42,9 +42,9 @@ use sha2::{Digest, Sha256};
 
 use crate::ruleset::Ruleset;
 
-/// Current artifact schema. Readers reject anything newer (I8): silent
-/// best-effort parsing of a future schema is how logs rot undetected.
-pub const SCHEMA: u32 = 5;
+/// Current artifact schema. Readers reject anything newer OR pre-v6 unscrubbed
+/// schemas (I8 / I21a): run `uniscope migrate` to upgrade legacy stores.
+pub const SCHEMA: u32 = 6;
 
 /// Maximum decompressed snapshot payload size (128 MiB). Caps memory usage so
 /// corrupted or hostile zstd frames (decompression bombs) fail loudly instead
@@ -72,10 +72,12 @@ pub fn decompress_bounded(compressed: &[u8], max_bytes: usize) -> Result<Vec<u8>
     }
     Ok(out)
 }
-// SCHEMA history. A bump marks a change to the projection's canonical bytes;
-// drift hashes are not comparable across a bump (compare with `diff`), and
-// every earlier schema remains loadable — `snapshot_store` pins the wire
-// shapes of 1–4.
+// SCHEMA history. A bump marks a change to persisted artifact or projection
+// semantics; normal readers require SCHEMA (6), while `uniscope migrate`
+// loads 1–6 via `SnapshotStore::load_for_migrate` and upgrades in place:
+//   5 → 6  omit credential fields before hashing/compression and record
+//          per-surface `withheld` paths (I21a); clean break requiring
+//          `uniscope migrate` on legacy stores.
 //   4 → 5  nested arrays are sorted by the same row key `diff` joins on
 //          (I24). Before, a reordered nested array keyed by something other
 //          than `name` moved the drift hash while `diff` reported nothing.
@@ -123,10 +125,15 @@ pub struct Snapshot {
     pub drift_hash: String,
     /// What fed the drift hash, spelled out so the artifact explains itself.
     pub drift_basis: Vec<String>,
+    /// Per-surface deduplicated paths omitted at capture by `[capture]` scrub rules (I21a).
+    /// Empty `{}` when nothing matched — distinct from an unscrubbed pre-v6
+    /// artifact, which lacks this field and carries `schema < 6`.
+    pub withheld: BTreeMap<String, Vec<String>>,
     /// The reachability matrix (I9): completeness is data, not metadata.
     pub fetches: Vec<FetchRecord>,
-    /// Raw responses verbatim, keyed by registry endpoint name. Key order and
-    /// body key order are preserved on round-trip (serde_json preserve_order).
+    /// Retained responses (I21/I21a), keyed by registry endpoint name. Key
+    /// order and body key order are preserved on round-trip (serde_json
+    /// preserve_order).
     pub responses: Map<String, Value>,
 }
 
@@ -191,6 +198,11 @@ pub enum StoreError {
         found: u32,
         supported: u32,
     },
+    /// Artifact predates the `SCHEMA = 6` credential-scrubbing cutover (I21a).
+    LegacySchemaRequiresMigrate {
+        found: u32,
+        required: u32,
+    },
     /// Site internal name contains path-traversal or separator characters.
     InvalidSite(String),
     Parse(String),
@@ -212,6 +224,11 @@ impl fmt::Display for StoreError {
             StoreError::SchemaFromTheFuture { found, supported } => write!(
                 f,
                 "snapshot schema {found} is newer than supported {supported}; refusing to guess"
+            ),
+            StoreError::LegacySchemaRequiresMigrate { found, required } => write!(
+                f,
+                "snapshot uses legacy unscrubbed schema {found} (required: {required}); \
+                 run `uniscope migrate` (or `uniscope migrate --dry-run` to preview)"
             ),
             StoreError::DriftHashInconsistent { header, recomputed } => write!(
                 f,
@@ -347,6 +364,248 @@ pub(crate) fn write_atomic_fsync(
 const INDEX_FILENAME: &str = "index.json";
 const INDEX_SCHEMA: u32 = 1;
 
+/// Filename for the site-level store schema and capture-scrub floor stamp.
+pub const STORE_STAMP_FILENAME: &str = "store.json";
+
+/// Site-wide floor stamp (`<site_dir>/store.json`) recording the minimum
+/// snapshot schema and capture-scrub fingerprint guaranteed across every
+/// persisted snapshot and event file in `<site_dir>`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StoreStamp {
+    pub schema: u32,
+    pub scrub_fingerprint: String,
+}
+
+/// Evaluated migration/scrub status of one `<site_dir>`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SiteStoreState {
+    /// No snapshots or event streams exist yet (fresh Day-0 directory).
+    Empty,
+    /// Store stamp matches `SCHEMA` and the active ruleset's `scrub_fingerprint`.
+    Current(StoreStamp),
+    /// Store is at `SCHEMA`, while `scrub_fingerprint` predates the active
+    /// binary or `[capture].scrub` config (Tier 2: read verbs work, `doctor` warns).
+    ScrubOutdated {
+        stamp: StoreStamp,
+        current_scrub_fingerprint: String,
+    },
+    /// Store holds pre-v6 or unstamped artifacts (Tier 1: `doctor` fails and
+    /// read verbs refuse until `uniscope migrate` runs).
+    RequiresMigrate { reason: String },
+    /// Store stamp declares a future `SCHEMA` newer than this binary.
+    FromTheFuture { found: u32, supported: u32 },
+}
+
+pub const MIGRATE_SWAPPING_MARKER: &str = ".migrate-swapping";
+pub const MIGRATE_CLEANING_MARKER: &str = ".migrate-cleaning";
+
+/// Refuse opening a site store for writes when an earlier `uniscope migrate`
+/// was interrupted mid-swap or mid-cleanup — before creating `snapshots/` or
+/// `events/` directories that would obscure `.migrate-bak` recovery.
+pub fn check_no_interrupted_migration(site_dir: &Path) -> Result<(), String> {
+    if site_dir.join(MIGRATE_SWAPPING_MARKER).exists()
+        || site_dir.join(MIGRATE_CLEANING_MARKER).exists()
+    {
+        return Err(
+            "previous migration was interrupted; run `uniscope migrate` to complete recovery"
+                .to_string(),
+        );
+    }
+    for bak in [
+        "snapshots.migrate-bak",
+        "events.migrate-bak",
+        "collector_runs.jsonl.migrate-bak",
+    ] {
+        if site_dir.join(bak).exists() {
+            return Err(format!(
+                "previous migration left {bak}; run `uniscope migrate` to complete recovery"
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// True when `<site_dir>` already contains any snapshot, event stream/archive/
+/// sidecar, collector-run log, or `.tmp-*` crash artifact — or when directory
+/// enumeration fails for any reason other than `NotFound` (fail closed).
+pub fn site_has_data_artifacts(site_dir: &Path) -> bool {
+    match fs::read_dir(site_dir) {
+        Ok(entries) => {
+            for entry in entries {
+                let Ok(entry) = entry else { return true };
+                let name = entry.file_name();
+                let s = name.to_string_lossy();
+                if s == "collector_runs.jsonl" || s.starts_with(".tmp-") {
+                    return true;
+                }
+            }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return false,
+        Err(_) => return true,
+    }
+
+    let snaps_dir = site_dir.join("snapshots");
+    match fs::read_dir(&snaps_dir) {
+        Ok(entries) => {
+            for entry in entries {
+                let Ok(entry) = entry else { return true };
+                let name = entry.file_name();
+                let s = name.to_string_lossy();
+                if s.ends_with(".json.zst") || s.starts_with(".tmp-") {
+                    return true;
+                }
+            }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(_) => return true,
+    }
+
+    let events_dir = site_dir.join("events");
+    if events_dir.join("all.jsonl").is_file() {
+        return true;
+    }
+    for sub in ["events", "events/archive", "events/backfill"] {
+        match fs::read_dir(site_dir.join(sub)) {
+            Ok(entries) => {
+                for entry in entries {
+                    let Ok(entry) = entry else { return true };
+                    let name = entry.file_name();
+                    let s = name.to_string_lossy();
+                    if s.ends_with(".zst") || s.ends_with(".jsonl") || s.starts_with(".tmp-") {
+                        return true;
+                    }
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(_) => return true,
+        }
+    }
+    false
+}
+
+/// Atomically write `<site_dir>/store.json` with `0600` permissions.
+pub fn write_store_stamp(site_dir: &Path, stamp: &StoreStamp) -> std::io::Result<()> {
+    ensure_private_dir(site_dir)?;
+    let mut bytes = serde_json::to_vec_pretty(stamp).map_err(std::io::Error::other)?;
+    bytes.push(b'\n');
+    let nonce = next_tmp_nonce();
+    let tmp = site_dir.join(format!(".tmp-store-{}-{nonce}", std::process::id()));
+    let dest = site_dir.join(STORE_STAMP_FILENAME);
+    write_atomic_fsync(&tmp, &dest, site_dir, &bytes)
+}
+
+/// Before persisting an artifact onto an already-stamped site, durably mark
+/// `store.json` as `"mixed"` if `existing.scrub_fingerprint != scrub_fingerprint`
+/// so a crash after the artifact write (before post-write bookkeeping) can
+/// never leave B's bytes under A's `"Current"` stamp.
+pub(crate) fn mark_store_mixed_before_write(
+    site_dir: &Path,
+    scrub_fingerprint: &str,
+) -> std::io::Result<()> {
+    let dest = site_dir.join(STORE_STAMP_FILENAME);
+    match fs::read(&dest) {
+        Ok(bytes) => {
+            if let Ok(existing) = serde_json::from_slice::<StoreStamp>(&bytes)
+                && existing.schema == SCHEMA
+                && existing.scrub_fingerprint != scrub_fingerprint
+                && existing.scrub_fingerprint != "mixed"
+            {
+                write_store_stamp(
+                    site_dir,
+                    &StoreStamp {
+                        schema: SCHEMA,
+                        scrub_fingerprint: "mixed".to_string(),
+                    },
+                )?;
+            }
+            Ok(())
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e),
+    }
+}
+
+/// Initialize `<site_dir>/store.json` AFTER the first durable write into a
+/// brand-new empty site directory (`was_empty == true`). Never stamps a
+/// pre-existing legacy directory (`was_empty == false`).
+pub(crate) fn init_store_stamp_after_first_write(
+    site_dir: &Path,
+    was_empty: bool,
+    scrub_fingerprint: &str,
+) -> std::io::Result<()> {
+    // Only stamp if the site was empty before this run AND at least one durable
+    // artifact now exists on disk (an empty event poll with 0 rows writes no
+    // artifact and leaves the directory uninitialized).
+    if !was_empty || !site_has_data_artifacts(site_dir) {
+        return Ok(());
+    }
+    let dest = site_dir.join(STORE_STAMP_FILENAME);
+    if dest.exists() {
+        return Ok(());
+    }
+    write_store_stamp(
+        site_dir,
+        &StoreStamp {
+            schema: SCHEMA,
+            scrub_fingerprint: scrub_fingerprint.to_string(),
+        },
+    )
+}
+
+/// Inspect `<site_dir>` without creating files or directories.
+pub fn inspect_site_store_state(site_dir: &Path, ruleset: &Ruleset) -> SiteStoreState {
+    if let Err(msg) = check_no_interrupted_migration(site_dir) {
+        return SiteStoreState::RequiresMigrate { reason: msg };
+    }
+    let stamp_path = site_dir.join(STORE_STAMP_FILENAME);
+    match fs::read(&stamp_path) {
+        Ok(bytes) => match serde_json::from_slice::<StoreStamp>(&bytes) {
+            Ok(stamp) if stamp.schema > SCHEMA => SiteStoreState::FromTheFuture {
+                found: stamp.schema,
+                supported: SCHEMA,
+            },
+            Ok(stamp) if stamp.schema < SCHEMA => SiteStoreState::RequiresMigrate {
+                reason: format!(
+                    "store uses legacy schema {} (current: {SCHEMA}); run `uniscope migrate` \
+                     (or `uniscope migrate --dry-run` to preview)",
+                    stamp.schema
+                ),
+            },
+            Ok(stamp) => {
+                let current_fp = ruleset.scrub_fingerprint();
+                if stamp.scrub_fingerprint != current_fp {
+                    SiteStoreState::ScrubOutdated {
+                        stamp,
+                        current_scrub_fingerprint: current_fp.to_string(),
+                    }
+                } else {
+                    SiteStoreState::Current(stamp)
+                }
+            }
+            Err(_) => SiteStoreState::RequiresMigrate {
+                reason: "store.json is unreadable or malformed; run `uniscope migrate` \
+                         (or `uniscope migrate --dry-run` to preview)"
+                    .to_string(),
+            },
+        },
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            if site_has_data_artifacts(site_dir) {
+                SiteStoreState::RequiresMigrate {
+                    reason: format!(
+                        "store predates schema {SCHEMA} credential scrubbing; run `uniscope migrate` \
+                         (or `uniscope migrate --dry-run` to preview)"
+                    ),
+                }
+            } else {
+                SiteStoreState::Empty
+            }
+        }
+        Err(e) => SiteStoreState::RequiresMigrate {
+            reason: format!("cannot read {}: {e}", stamp_path.display()),
+        },
+    }
+}
+
 /// Strictly derived, disposable metadata for one snapshot artifact.
 ///
 /// Cached in `snapshots/index.json` so read verbs like `diff` can resolve
@@ -447,6 +706,7 @@ impl SnapshotStore {
     pub fn open(root: &Path, site_internal_name: &str) -> Result<Self, StoreError> {
         validate_site_name(site_internal_name).map_err(StoreError::InvalidSite)?;
         let site_dir = root.join("sites").join(site_internal_name);
+        check_no_interrupted_migration(&site_dir).map_err(StoreError::Io)?;
         let dir = site_dir.join("snapshots");
         ensure_private_dir(&site_dir).map_err(|e| StoreError::Io(e.to_string()))?;
         ensure_private_dir(&dir).map_err(|e| StoreError::Io(e.to_string()))?;
@@ -511,6 +771,12 @@ impl SnapshotStore {
 
         let _lock =
             SiteLock::acquire(self.site_dir()).map_err(|e| StoreError::Io(e.to_string()))?;
+        check_no_interrupted_migration(self.site_dir()).map_err(StoreError::Io)?;
+        let was_empty = !site_has_data_artifacts(self.site_dir());
+        if snapshot.schema == SCHEMA {
+            mark_store_mixed_before_write(self.site_dir(), ruleset.scrub_fingerprint())
+                .map_err(|e| StoreError::Io(e.to_string()))?;
+        }
         let nonce = next_tmp_nonce();
         let tmp_path = self.dir.join(format!(
             ".tmp-{}-{nonce}-{integrity_hash}",
@@ -526,6 +792,14 @@ impl SnapshotStore {
         };
         let meta = SnapshotMeta::from_snapshot(&reference, snapshot);
         self.upsert_index_entry(meta)?;
+        if snapshot.schema == SCHEMA {
+            init_store_stamp_after_first_write(
+                self.site_dir(),
+                was_empty,
+                ruleset.scrub_fingerprint(),
+            )
+            .map_err(|e| StoreError::Io(e.to_string()))?;
+        }
 
         Ok(reference)
     }
@@ -553,19 +827,24 @@ impl SnapshotStore {
             .collect()
     }
 
-    fn write_index_entries(&self, entries: Vec<SnapshotMeta>) -> Result<(), StoreError> {
+    pub(crate) fn write_index_entries_to(
+        dir: &Path,
+        entries: Vec<SnapshotMeta>,
+    ) -> Result<(), StoreError> {
         let bytes = serde_json::to_vec(&SnapshotIndex {
             schema: INDEX_SCHEMA,
             entries,
         })
         .map_err(|e| StoreError::Parse(e.to_string()))?;
         let nonce = next_tmp_nonce();
-        let tmp_path = self
-            .dir
-            .join(format!(".tmp-index-{}-{nonce}", std::process::id()));
-        write_atomic_fsync(&tmp_path, &self.dir.join(INDEX_FILENAME), &self.dir, &bytes)
+        let tmp_path = dir.join(format!(".tmp-index-{}-{nonce}", std::process::id()));
+        write_atomic_fsync(&tmp_path, &dir.join(INDEX_FILENAME), dir, &bytes)
             .map_err(|e| StoreError::Io(e.to_string()))?;
         Ok(())
+    }
+
+    fn write_index_entries(&self, entries: Vec<SnapshotMeta>) -> Result<(), StoreError> {
+        Self::write_index_entries_to(&self.dir, entries)
     }
 
     fn load_metas_parallel(
@@ -784,7 +1063,7 @@ impl SnapshotStore {
                 .file_name()
                 .map(|n| n.to_string_lossy().to_string())
                 .unwrap_or_default();
-            if name == INDEX_FILENAME {
+            if name == INDEX_FILENAME && fs::symlink_metadata(&path).is_ok_and(|m| m.is_file()) {
                 continue;
             }
             if name.starts_with(".tmp-") {
@@ -837,7 +1116,7 @@ impl SnapshotStore {
             match cached.get(&(filename, reference.integrity_hash.clone())) {
                 Some(entry)
                     if entry.stamp == reference.stamp
-                        && entry.schema <= SCHEMA
+                        && entry.schema == SCHEMA
                         && entry
                             .collected_at_ms
                             .map(iso_stamp)
@@ -897,9 +1176,59 @@ impl SnapshotStore {
                 found: snap.schema,
                 supported: SCHEMA,
             }),
+            Ok(snap) if snap.schema < SCHEMA => Err(StoreError::LegacySchemaRequiresMigrate {
+                found: snap.schema,
+                required: SCHEMA,
+            }),
             Ok(snap) => Ok(snap),
             Err(parse_err) => {
-                if let Ok(probe) = serde_json::from_slice::<SchemaProbe>(bytes)
+                if let Ok(probe) = serde_json::from_slice::<SchemaProbe>(bytes) {
+                    if probe.schema > SCHEMA {
+                        return Err(StoreError::SchemaFromTheFuture {
+                            found: probe.schema,
+                            supported: SCHEMA,
+                        });
+                    }
+                    if probe.schema < SCHEMA {
+                        return Err(StoreError::LegacySchemaRequiresMigrate {
+                            found: probe.schema,
+                            required: SCHEMA,
+                        });
+                    }
+                }
+                Err(StoreError::Parse(parse_err.to_string()))
+            }
+        }
+    }
+
+    /// Load a snapshot of schema `1..=SCHEMA` strictly for `uniscope migrate`.
+    ///
+    /// Verifies the integrity hash, rejects `schema == 0` or `schema > SCHEMA`,
+    /// and decodes legacy `1..=5` artifacts (which lack `withheld`) cleanly.
+    pub fn load_for_migrate(&self, snapshot: &SnapshotRef) -> Result<Snapshot, StoreError> {
+        let bytes = self.read_verified_bytes(snapshot)?;
+        match serde_json::from_slice::<MigrateWireSnapshot>(&bytes) {
+            Ok(parsed) if parsed.schema > SCHEMA => Err(StoreError::SchemaFromTheFuture {
+                found: parsed.schema,
+                supported: SCHEMA,
+            }),
+            Ok(parsed) if parsed.schema == 0 => Err(StoreError::Parse(
+                "snapshot schema 0 is invalid".to_string(),
+            )),
+            Ok(parsed) => Ok(Snapshot {
+                schema: parsed.schema,
+                collector: parsed.collector,
+                controller: parsed.controller,
+                collected_at_ms: parsed.collected_at_ms,
+                duration_ms: parsed.duration_ms,
+                drift_hash: parsed.drift_hash,
+                drift_basis: parsed.drift_basis,
+                withheld: parsed.withheld.unwrap_or_default(),
+                fetches: parsed.fetches,
+                responses: parsed.responses,
+            }),
+            Err(parse_err) => {
+                if let Ok(probe) = serde_json::from_slice::<SchemaProbe>(&bytes)
                     && probe.schema > SCHEMA
                 {
                     return Err(StoreError::SchemaFromTheFuture {
@@ -983,6 +1312,7 @@ impl<'de, F: Fn(&str) -> bool> serde::de::DeserializeSeed<'de> for FilteredSnaps
                 let mut duration_ms = None;
                 let mut drift_hash = None;
                 let mut drift_basis = None;
+                let mut withheld = None;
                 let mut fetches = None;
                 let mut responses = None;
 
@@ -1030,6 +1360,12 @@ impl<'de, F: Fn(&str) -> bool> serde::de::DeserializeSeed<'de> for FilteredSnaps
                             }
                             drift_basis = Some(map.next_value()?);
                         }
+                        "withheld" => {
+                            if withheld.is_some() {
+                                return Err(A::Error::duplicate_field("withheld"));
+                            }
+                            withheld = Some(map.next_value()?);
+                        }
                         "fetches" => {
                             if fetches.is_some() {
                                 return Err(A::Error::duplicate_field("fetches"));
@@ -1060,6 +1396,7 @@ impl<'de, F: Fn(&str) -> bool> serde::de::DeserializeSeed<'de> for FilteredSnaps
                     drift_hash: drift_hash.ok_or_else(|| A::Error::missing_field("drift_hash"))?,
                     drift_basis: drift_basis
                         .ok_or_else(|| A::Error::missing_field("drift_basis"))?,
+                    withheld: withheld.ok_or_else(|| A::Error::missing_field("withheld"))?,
                     fetches: fetches.ok_or_else(|| A::Error::missing_field("fetches"))?,
                     responses: responses.ok_or_else(|| A::Error::missing_field("responses"))?,
                 })
@@ -1111,6 +1448,20 @@ impl<'de, F: Fn(&str) -> bool> serde::de::DeserializeSeed<'de> for FilteredRespo
 
         deserializer.deserialize_map(ResponsesVisitor { keep: self.keep })
     }
+}
+
+#[derive(Deserialize)]
+struct MigrateWireSnapshot {
+    schema: u32,
+    collector: String,
+    controller: ControllerInfo,
+    collected_at_ms: Option<u64>,
+    duration_ms: u64,
+    drift_hash: String,
+    drift_basis: Vec<String>,
+    withheld: Option<BTreeMap<String, Vec<String>>>,
+    fetches: Vec<FetchRecord>,
+    responses: Map<String, Value>,
 }
 
 #[derive(Deserialize)]
@@ -1177,12 +1528,27 @@ pub fn drift_basis(ruleset: &Ruleset) -> Vec<String> {
 /// whose shape defies row extraction is projected verbatim — shape-honest,
 /// still hashable.
 ///
-/// Note on secrets: exclude-mode means vendor `x_*` fields (device auth keys)
-/// are classified config and so enter the hash. That is deliberate and safe —
-/// key rotation is a real event worth noticing, the raw log already holds these
-/// values verbatim on the operator's own disk, and the diff layer redacts
-/// every `x_*` VALUE before it can reach a report.
+/// Capture scrubbing (I21a) omits credential fields before hashing, and this
+/// projection re-applies the active `[capture]` scrub policy idempotently on read so
+/// newly added `[capture].scrub` patterns hide matched fields immediately even
+/// before `uniscope migrate` rewrites older `SCHEMA = 6` files. Output
+/// redaction remains independent as a report-time backstop.
 pub fn config_projection(responses: &Map<String, Value>, ruleset: &Ruleset) -> Value {
+    config_projection_inner(responses, ruleset, true)
+}
+
+/// Config projection using `ruleset.classify` WITHOUT re-applying `[capture]`
+/// scrub filtering, used by `uniscope doctor` to inspect what is physically stored
+/// on disk under the active classification.
+pub fn config_projection_unscrubbed(responses: &Map<String, Value>, ruleset: &Ruleset) -> Value {
+    config_projection_inner(responses, ruleset, false)
+}
+
+fn config_projection_inner(
+    responses: &Map<String, Value>,
+    ruleset: &Ruleset,
+    apply_scrub: bool,
+) -> Value {
     let mut projection = Map::new();
 
     for (surface, rule) in &ruleset.classify {
@@ -1194,7 +1560,17 @@ pub fn config_projection(responses: &Map<String, Value>, ruleset: &Ruleset) -> V
                 let mut picked: Vec<Value> = rows
                     .iter()
                     .map(|row| {
-                        let mut p = project_row(surface, row, rule, ruleset);
+                        // Scrub BEFORE `project_row` so telemetry exclusions on
+                        // nested row identities (e.g. `radio_table[*].name`)
+                        // never alter path addressing relative to capture time:
+                        // `config_projection(scrub(resp)) == config_projection(resp)`.
+                        let mut p = if apply_scrub {
+                            let mut clean = row.clone();
+                            crate::scrub::scrub_projected_surface(surface, &mut clean, ruleset);
+                            project_row(surface, &clean, rule, ruleset)
+                        } else {
+                            project_row(surface, row, rule, ruleset)
+                        };
                         normalize_nested_keyed_arrays(&mut p);
                         p
                     })
@@ -1202,7 +1578,13 @@ pub fn config_projection(responses: &Map<String, Value>, ruleset: &Ruleset) -> V
                 sort_rows(&mut picked, &rule.row_key);
                 Value::Array(picked)
             }
-            None => body.clone(), // shape defied rows: verbatim, not guessed
+            None => {
+                let mut raw = body.clone(); // shape defied rows: verbatim, not guessed
+                if apply_scrub {
+                    crate::scrub::scrub_projected_surface(surface, &mut raw, ruleset);
+                }
+                raw
+            }
         };
         projection.insert(surface.clone(), projected);
     }
@@ -1425,6 +1807,10 @@ fn write_canonical(v: &Value, out: &mut Vec<u8>) {
                 .as_bytes(),
         ),
     }
+}
+
+pub(crate) fn hex_sha256_prefix12(bytes: &[u8]) -> String {
+    hex(&Sha256::digest(bytes))[..12].to_string()
 }
 
 fn hex(bytes: &[u8]) -> String {

@@ -178,6 +178,9 @@ impl SnapshotCorpus {
     /// Returns `Err` if the newest snapshot (or any same-second tie candidate
     /// at the newest position) is unreadable.
     pub(crate) fn load_newest(data_dir: &Path, site: &str) -> Result<NewestSnapshot, StoreError> {
+        let site_dir = data_dir.join("sites").join(site);
+        let _lock = uniscope::log::SiteLock::acquire_shared_if_exists(&site_dir)
+            .map_err(|e| StoreError::Io(format!("acquiring shared site lock: {e}")))?;
         let store = SnapshotStore::open_readonly(data_dir, site)?;
         let listing = store.list()?;
         let total_listed = listing.snapshots.len();
@@ -235,6 +238,9 @@ impl SnapshotCorpus {
         MapSnap: Fn(SnapshotRef, Snapshot, bool) -> T + Sync,
         OnBatch: FnMut(Vec<T>),
     {
+        let site_dir = data_dir.join("sites").join(site);
+        let _lock = uniscope::log::SiteLock::acquire_shared_if_exists(&site_dir)
+            .map_err(|e| StoreError::Io(format!("acquiring shared site lock: {e}")))?;
         let store = SnapshotStore::open_readonly(data_dir, site)?;
         let listing = store.list()?;
 
@@ -525,6 +531,7 @@ mod tests {
             duration_ms: 1,
             drift_hash: drift_hash(&proj),
             drift_basis: drift_basis(ruleset),
+            withheld: std::collections::BTreeMap::new(),
             fetches: Vec::new(),
             responses,
         };
@@ -648,6 +655,7 @@ mod tests {
                 duration_ms: 1,
                 drift_hash: drift_hash(&proj),
                 drift_basis: drift_basis(&ruleset),
+                withheld: std::collections::BTreeMap::new(),
                 fetches: Vec::new(),
                 responses,
             };

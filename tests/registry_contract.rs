@@ -262,6 +262,12 @@ fn endpoint_names_are_unique_and_stable() {
         expected.len(),
         "duplicate endpoint names: {expected:?}"
     );
+    let expected_names: Vec<&str> = expected.iter().map(|(_, s)| *s).collect();
+    assert_eq!(
+        Endpoint::all_names(),
+        expected_names.as_slice(),
+        "Endpoint::all_names() drifted from variant list"
+    );
 }
 
 #[test]

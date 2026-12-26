@@ -35,6 +35,7 @@ fn snapshot_of(responses: Map<String, Value>, rs: &Ruleset) -> Snapshot {
         duration_ms: 1,
         drift_hash: drift_hash(&projection),
         drift_basis: drift_basis(rs),
+        withheld: std::collections::BTreeMap::new(),
         fetches: vec![],
         responses,
     }
@@ -705,20 +706,34 @@ fn an_unusable_first_key_falls_through_to_the_next() {
 #[test]
 fn a_secret_inside_a_whole_array_dump_is_still_withheld() {
     let rs = Ruleset::embedded().unwrap();
-    // No usable row identity anywhere, so the array is compared whole.
-    let blob = |k: &str| json!({"lldp_table": [{"chassis_id": "aa", "x_authkey": k}]});
+    // 1. Credential keys (`x_authkey`) inside an unkeyed array are omitted by
+    //    `[scrub]` before projection, so rotating `x_authkey` alone emits nothing.
+    let cred_blob = |k: &str| json!({"lldp_table": [{"chassis_id": "aa", "x_authkey": k}]});
+    let (cred_changes, _) = diff_snapshots(
+        &snapshot_of(device(cred_blob("hunter3")), &rs),
+        &snapshot_of(device(cred_blob("hunter4")), &rs),
+        &rs,
+    );
+    assert!(cred_changes.is_empty(), "{cred_changes:?}");
+
+    // 2. Non-scrubbed `[output].redact` keys (`wireguard_public_key` matching
+    //    `*key*`) inside an unkeyed whole-array dump are still caught by
+    //    `value_has_secret_key` at report time.
+    let out_blob =
+        |k: &str| json!({"lldp_table": [{"chassis_id": "aa", "wireguard_public_key": k}]});
     let (changes, _) = diff_snapshots(
-        &snapshot_of(device(blob("hunter3")), &rs),
-        &snapshot_of(device(blob("hunter4")), &rs),
+        &snapshot_of(device(out_blob("pub-one")), &rs),
+        &snapshot_of(device(out_blob("pub-two")), &rs),
         &rs,
     );
     let rendered = serde_json::to_string(&changes).unwrap();
     assert!(
-        !rendered.contains("hunter3") && !rendered.contains("hunter4"),
-        "a short secret leaked from a whole-array dump: {rendered}"
+        !rendered.contains("pub-one") && !rendered.contains("pub-two"),
+        "a `[output].redact`-matched key leaked from a whole-array dump: {rendered}"
     );
-    // Control: the CHANGE is still reported, and a benign blob is untouched.
     assert!(!changes.is_empty());
+
+    // 3. Control: a benign blob is untouched.
     let (benign, _) = diff_snapshots(
         &snapshot_of(device(json!({"lldp_table": [{"chassis_id": "aa"}]})), &rs),
         &snapshot_of(device(json!({"lldp_table": [{"chassis_id": "bb"}]})), &rs),
@@ -1813,6 +1828,66 @@ fn retention_config_validates_merges_and_never_moves_fingerprint() {
         assert!(
             err.contains(expected_substr),
             "{label}: expected {expected_substr:?}, got: {err}"
+        );
+    }
+}
+
+#[test]
+fn capture_scrub_config_is_additive_isolated_from_thresholds_and_guards_identity_keys() {
+    let base = Ruleset::embedded().unwrap();
+    assert!(base.capture.scrub.is_empty());
+
+    // Threshold, mute, context, and classify edits must NEVER move `scrub_fingerprint`
+    // (otherwise routine config tweaks would nag the operator to run `migrate`).
+    let non_scrub = Ruleset::parse_overlay_str(
+        r#"
+[thresholds]
+ap_retry_pct = 15.0
+[[quiet]]
+match = "stat_device[*].led_override*"
+[[context]]
+match = "02:00:00:00:00:01"
+text = "garage AP"
+[classify.stat_device]
+also_telemetry = ["custom_counter"]
+"#,
+        "non_scrub.toml",
+    )
+    .unwrap();
+    assert_eq!(
+        non_scrub.scrub_fingerprint(),
+        base.scrub_fingerprint(),
+        "non-scrub edits moved scrub_fingerprint"
+    );
+    assert_ne!(non_scrub.fingerprint(), base.fingerprint());
+
+    // `[capture].scrub` moves both `scrub_fingerprint` and `fingerprint`, and appears in `basis_lines`.
+    let scrubbed = Ruleset::parse_overlay_str(
+        "[capture]\nscrub = [\"stat_health[*].isp_name\", \"snmp_*\"]\n",
+        "scrub.toml",
+    )
+    .unwrap();
+    assert_ne!(scrubbed.scrub_fingerprint(), base.scrub_fingerprint());
+    assert_ne!(scrubbed.fingerprint(), base.fingerprint());
+    assert!(
+        scrubbed
+            .basis_lines()
+            .iter()
+            .any(|l| l.contains("capture scrub:") && l.contains("stat_health[*].isp_name")),
+        "scrub basis missing: {:?}",
+        scrubbed.basis_lines()
+    );
+
+    // Structural identity keys and typo'd surfaces fail loudly at load.
+    for bad in [
+        "[capture]\nscrub = [\"*id*\"]\n",
+        "[capture]\nscrub = [\"stat_device[*].mac\"]\n",
+        "[capture]\nscrub = [\"stat_devce[*].snmp_contact\"]\n",
+        "[capture]\nvalues = [\"literal-secret\"]\n",
+    ] {
+        assert!(
+            Ruleset::parse_overlay_str(bad, "bad_capture.toml").is_err(),
+            "expected invalid [capture] overlay to fail: {bad}"
         );
     }
 }

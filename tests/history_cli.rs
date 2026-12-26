@@ -50,6 +50,7 @@ fn snapshot_from_responses(at_ms: Option<u64>, responses: Map<String, Value>) ->
         duration_ms: 1,
         drift_hash: drift_hash(&projection),
         drift_basis: drift_basis(&rules),
+        withheld: std::collections::BTreeMap::new(),
         fetches: Vec::new(),
         responses,
     }

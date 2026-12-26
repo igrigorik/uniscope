@@ -52,6 +52,7 @@ fn snapshot_with(responses: Map<String, Value>) -> Snapshot {
         duration_ms: 1234,
         drift_hash: drift_hash(&projection),
         drift_basis: drift_basis(&rules()),
+        withheld: std::collections::BTreeMap::new(),
         fetches: vec![FetchRecord {
             endpoint: "stat_device".to_string(),
             method: "GET".to_string(),
@@ -153,12 +154,11 @@ fn a_renamed_snapshot_with_a_foreign_stamp_is_an_anomaly_not_a_snapshot() {
 }
 
 #[test]
-fn historical_schema_1_through_4_wire_shapes_remain_loadable() {
-    // The schema-defining revisions 5599e09, 1d23c1a, 1e62ed1, and fb7d72d
-    // carry this persisted field shape; schema 1's numeric latency also decodes
-    // into today's Option. Write raw artifacts rather than use append(): old
-    // drift hashes belong to their own era and load must not recompute them
-    // under today's ruleset.
+fn historical_schema_1_through_5_refuse_normal_load_and_load_for_migrate() {
+    // Clean break (SCHEMA = 6): normal readers refuse pre-v6 unscrubbed
+    // snapshots with `LegacySchemaRequiresMigrate`, while `load_for_migrate`
+    // loads historical schemas 1–5 with their original headers intact so
+    // `uniscope migrate` can upgrade them in place.
     let dir = scratch("historical-schemas");
     let store = SnapshotStore::open(&dir, "historical").unwrap();
     for schema in [1, 2, 3, 4, 5] {
@@ -173,26 +173,29 @@ fn historical_schema_1_through_4_wire_shapes_remain_loadable() {
     let listing = store.list().unwrap();
     assert!(listing.anomalies.is_empty(), "{:#?}", listing.anomalies);
     assert_eq!(listing.snapshots.len(), 5);
-    let loaded: Vec<_> = listing
-        .snapshots
-        .iter()
-        .map(|snapshot| store.load(snapshot).unwrap())
-        .collect();
-    assert_eq!(
-        loaded
-            .iter()
-            .map(|snapshot| snapshot.schema)
-            .collect::<Vec<_>>(),
-        vec![1, 2, 3, 4, 5]
-    );
-    for snapshot in &loaded {
-        assert_eq!(
-            snapshot.drift_hash,
-            format!("schema-{}-era-specific", snapshot.schema),
-            "load reinterpreted an historical drift hash"
+    for (idx, snap_ref) in listing.snapshots.iter().enumerate() {
+        let expected_schema = (idx + 1) as u32;
+        let err = store.load(snap_ref).unwrap_err();
+        assert!(
+            matches!(
+                err,
+                uniscope::log::StoreError::LegacySchemaRequiresMigrate {
+                    found,
+                    required
+                } if found == expected_schema && required == SCHEMA
+            ),
+            "expected LegacySchemaRequiresMigrate for schema {expected_schema}, got: {err}"
         );
-        assert_eq!(snapshot.fetches[0].latency_ms, Some(42));
-        assert_eq!(snapshot.responses["stat_device"]["data"], json!([]));
+
+        let migrated_input = store.load_for_migrate(snap_ref).unwrap();
+        assert_eq!(migrated_input.schema, expected_schema);
+        assert_eq!(
+            migrated_input.drift_hash,
+            format!("schema-{expected_schema}-era-specific"),
+            "load_for_migrate reinterpreted an historical drift hash"
+        );
+        assert_eq!(migrated_input.fetches[0].latency_ms, Some(42));
+        assert_eq!(migrated_input.responses["stat_device"]["data"], json!([]));
     }
 
     fs::remove_dir_all(&dir).ok();

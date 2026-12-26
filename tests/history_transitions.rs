@@ -27,6 +27,7 @@ fn snapshot(responses: Map<String, Value>, at_ms: u64) -> (u64, Snapshot) {
             duration_ms: 1,
             drift_hash: drift_hash(&projection),
             drift_basis: drift_basis(&rs),
+            withheld: std::collections::BTreeMap::new(),
             fetches: Vec::new(),
             responses,
         },
@@ -291,6 +292,7 @@ fn an_endpoint_appearing_is_a_note_not_a_transition() {
                 duration_ms: 1,
                 drift_hash: drift_hash(&projection),
                 drift_basis: drift_basis(&rs),
+                withheld: std::collections::BTreeMap::new(),
                 fetches: Vec::new(),
                 responses,
             },
@@ -481,6 +483,7 @@ fn a_hold_does_not_count_snapshots_where_the_surface_was_absent() {
                 duration_ms: 1,
                 drift_hash: drift_hash(&projection),
                 drift_basis: drift_basis(&rs),
+                withheld: std::collections::BTreeMap::new(),
                 fetches: Vec::new(),
                 responses,
             },
@@ -992,31 +995,40 @@ fn a_new_entity_after_a_surface_lapse_establishes_a_baseline() {
 /// endpoints are not reportable in either structured or human consumers.
 #[test]
 fn a_gap_spanning_secret_change_remains_redacted() {
-    let wlan = |secret: &str| {
+    // `x_passphrase` is omitted by `[scrub]`; `[output]` independently redacts
+    // surviving `*key*` / opaque fields across returning-carrier gaps.
+    let wlan = |pub_key: &str, psk: &str| {
         let mut responses = Map::new();
         responses.insert(
             "rest_wlanconf".to_string(),
             json!({"data": [{
                 "_id": "wlan-1",
                 "name": "private",
-                "x_passphrase": secret
+                "wireguard_public_key": pub_key,
+                "x_passphrase": psk
             }]}),
         );
         responses
     };
     let log = vec![
-        snapshot(wlan("old-secret"), 110 * HR),
+        snapshot(wlan("old-pub-key", "old-secret"), 110 * HR),
         snapshot(Map::new(), 111 * HR),
-        snapshot(wlan("new-secret"), 112 * HR),
+        snapshot(wlan("new-pub-key", "new-secret"), 112 * HR),
     ];
     let rs = Ruleset::embedded().unwrap();
     let h = history::build(&log, &rs);
+    assert!(
+        !h.addresses
+            .iter()
+            .any(|a| a.address.contains("x_passphrase")),
+        "x_passphrase must be omitted by scrub"
+    );
     let transition = h
         .addresses
         .iter()
         .flat_map(|address| address.transitions.iter())
-        .find(|transition| transition.path == "x_passphrase")
-        .expect("secret change remains nameable");
+        .find(|transition| transition.path == "wireguard_public_key")
+        .expect("output-redacted change remains nameable");
 
     assert_eq!(transition.intervening_unobserved_snapshots, 1);
     assert_eq!(

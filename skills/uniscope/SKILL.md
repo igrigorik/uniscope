@@ -48,7 +48,7 @@ required_environment_variables:
 
 Before starting an audit, verify the binary is installed and check your local ruleset, credentials, and log:
 - `uniscope --version` — confirm the installed CLI build.
-- `uniscope doctor` — read-only health check of config, credentials, the log, and whether recent collection runs succeeded (add `--controller` to probe live controller reachability using `[controller].url` or an explicit URL; run `uniscope config init --controller https://<host>` to save connection defaults). If it reports that collection has been failing, say so before analysing anything: the log is older than it looks.
+- `uniscope doctor` — read-only health check of config, credentials, the log (including whether `uniscope migrate` is needed after a schema or `[capture]` scrub update), and whether recent collection runs succeeded (add `--controller` to probe live controller reachability using `[controller].url` or an explicit URL; run `uniscope config init --controller https://<host>` to save connection defaults). If it reports that collection has been failing, say so before analysing anything: the log is older than it looks.
 
 ## Reference pages: read the one the task needs
 
@@ -61,7 +61,7 @@ This file is the judgement. The mechanics and per-rule explainers live beside it
 | You have a complaint and want the commands that test it | [`references/symptoms.md`](references/symptoms.md) |
 | You are about to recommend a change, record a prediction, or say whether a change worked | [`references/experiments.md`](references/experiments.md) |
 | The user wants controller or retention defaults set, a finding accepted, a change muted, a threshold moved, or a field reclassified | [`references/config.md`](references/config.md) |
-| Collection is failing, a fresh/Day-0 install needs onboarding, a schedule needs setting up, log retention needs pruning (`prune`), or `doctor` reports a problem | [`references/operations.md`](references/operations.md) |
+| Collection is failing, a fresh/Day-0 install needs onboarding, a schedule needs setting up, a store needs `migrate` or `prune`, or `doctor` reports a problem | [`references/operations.md`](references/operations.md) |
 
 If you have the binary and not these files, `uniscope skills show references/<name>.md` prints one.
 

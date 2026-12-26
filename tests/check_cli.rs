@@ -68,6 +68,7 @@ fn store_snapshot_with_clock(
         duration_ms: 1,
         drift_hash: drift_hash(&projection),
         drift_basis: drift_basis(&rs),
+        withheld: std::collections::BTreeMap::new(),
         // A COMPLETE reachability matrix. Without one,
         // `governance.collector_behind_binary` correctly reads the snapshot as
         // written by a collector that knew none of the planned surfaces, and the
@@ -568,6 +569,7 @@ fn predict_refuses_the_claims_that_cannot_fail() {
             duration_ms: 1,
             drift_hash: uniscope::log::drift_hash(&proj),
             drift_basis: uniscope::log::drift_basis(&rs),
+            withheld: std::collections::BTreeMap::new(),
             fetches: vec![],
             responses: resp,
         }
@@ -1013,6 +1015,7 @@ fn predict_distinct_min_samples_produce_distinct_ids_and_scopes_entity_to_surfac
         duration_ms: 1,
         drift_hash: String::new(),
         drift_basis: vec![],
+        withheld: std::collections::BTreeMap::new(),
         fetches: vec![],
         responses,
     };
@@ -1293,6 +1296,7 @@ fn predict_refuses_path_that_does_not_exist_on_claimed_entity() {
         duration_ms: 1,
         drift_hash: String::new(),
         drift_basis: vec![],
+        withheld: std::collections::BTreeMap::new(),
         fetches: vec![],
         responses,
     };
@@ -2287,6 +2291,7 @@ fn check_rule_filter_enforces_typos_isolates_rules_and_uses_newest_fast_path() {
                     duration_ms: 1,
                     drift_hash: drift_hash(&proj),
                     drift_basis: drift_basis(&rs),
+                    withheld: std::collections::BTreeMap::new(),
                     fetches: Vec::new(),
                     responses: responses.clone(),
                 },

@@ -31,6 +31,7 @@ fn append_snapshot(root: &Path, site: &str, responses: Map<String, Value>, at_ms
         duration_ms: 1,
         drift_hash: drift_hash(&projection),
         drift_basis: drift_basis(&rs),
+        withheld: std::collections::BTreeMap::new(),
         fetches: vec![],
         responses,
     };
@@ -813,6 +814,7 @@ fn inspect_dynamically_aligns_long_names_and_deduplicates_matching_header_timest
         duration_ms: 1,
         drift_hash: drift_hash(&proj),
         drift_basis: drift_basis(&rs),
+        withheld: std::collections::BTreeMap::new(),
         fetches: vec![],
         responses,
     };

@@ -96,6 +96,19 @@ pub struct ContextRule {
     pub accepted: bool,
 }
 
+/// Additional operator-declared capture scrubbing rules (`[capture]`).
+///
+/// Strictly additive over the built-in mandatory credential scrubber in
+/// [`crate::scrub`]: user rules can scrub additional fields before local
+/// storage (e.g. GeoIP/ISP metadata or a new vendor field), never weaken
+/// built-in credential rules, and never strip structural identity/join keys.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CaptureConfig {
+    #[serde(default)] // CONFIG-DEFAULT-OK: user config
+    pub scrub: Vec<String>,
+}
+
 /// Values that must never be printed in a report.
 ///
 /// Exclude-mode classification means the whole device object is configuration
@@ -447,6 +460,8 @@ struct OverlayFileShape {
     #[serde(default)] // CONFIG-DEFAULT-OK: user config
     context: Vec<ContextRule>,
     #[serde(default)] // CONFIG-DEFAULT-OK: user config
+    capture: Option<CaptureConfig>,
+    #[serde(default)] // CONFIG-DEFAULT-OK: user config
     output: Option<OutputRule>,
     #[serde(default)] // CONFIG-DEFAULT-OK: user config
     thresholds: Option<Thresholds>,
@@ -467,6 +482,8 @@ struct FileShape {
     #[serde(default)] // CONFIG-DEFAULT-OK: user config
     context: Vec<ContextRule>,
     #[serde(default)] // CONFIG-DEFAULT-OK: user config
+    capture: Option<CaptureConfig>,
+    #[serde(default)] // CONFIG-DEFAULT-OK: user config
     output: Option<OutputRule>,
     #[serde(default)] // CONFIG-DEFAULT-OK: user config
     thresholds: Option<Thresholds>,
@@ -480,11 +497,13 @@ pub struct Ruleset {
     pub classify: BTreeMap<String, SurfaceRule>,
     pub quiet: Vec<QuietRule>,
     pub context: Vec<ContextRule>,
+    pub capture: CaptureConfig,
     pub output: OutputRule,
     pub thresholds: Thresholds,
     /// Where the overlay came from, for the artifact's own record.
     pub source: String,
     fingerprint: String,
+    scrub_fingerprint: String,
 }
 
 #[derive(Debug)]
@@ -580,12 +599,15 @@ impl Ruleset {
             classify: file.classify,
             quiet: file.quiet,
             context: file.context,
+            capture: file.capture.unwrap_or_default(),
             output: file.output.unwrap_or_default(),
             thresholds: file.thresholds.unwrap_or_default(),
             source,
             fingerprint: String::new(),
+            scrub_fingerprint: String::new(),
         };
         rs.validate()?;
+        rs.scrub_fingerprint = crate::scrub::compute_scrub_fingerprint(&rs.capture.scrub);
         rs.fingerprint = rs.compute_fingerprint();
         Ok(rs)
     }
@@ -709,6 +731,13 @@ impl Ruleset {
                 self.thresholds.wan_latency_ms = Some(v);
             }
         }
+        if let Some(user_capture) = overlay.capture {
+            for pat in user_capture.scrub {
+                if !self.capture.scrub.contains(&pat) {
+                    self.capture.scrub.push(pat);
+                }
+            }
+        }
         if let Some(user_output) = overlay.output {
             // Redaction patterns EXTEND ours: shrinking the secret list should
             // require deleting our shipped default explicitly, not happen as a
@@ -722,6 +751,7 @@ impl Ruleset {
         }
         self.source = overlay_source;
         self.validate()?;
+        self.scrub_fingerprint = crate::scrub::compute_scrub_fingerprint(&self.capture.scrub);
         self.fingerprint = self.compute_fingerprint();
         Ok(self)
     }
@@ -1000,6 +1030,19 @@ impl Ruleset {
                 Some(_) => {}
             }
         }
+        let row_keys: BTreeMap<String, String> = self
+            .classify
+            .iter()
+            .map(|(s, r)| (s.clone(), r.row_key.clone()))
+            .collect();
+        if let Err(msg) =
+            crate::scrub::validate_omit_patterns_with_row_keys(&self.capture.scrub, &row_keys)
+        {
+            return Err(RulesetError::Invalid {
+                source: self.source.clone(),
+                message: msg,
+            });
+        }
         Ok(())
     }
 
@@ -1041,6 +1084,7 @@ impl Ruleset {
             put(c.text.as_deref().unwrap_or(""));
             put(if c.accepted { "accepted" } else { "" });
         }
+        put(&self.scrub_fingerprint);
         for r in &self.output.redact {
             put(r);
         }
@@ -1056,6 +1100,13 @@ impl Ruleset {
 
     pub fn fingerprint(&self) -> &str {
         &self.fingerprint
+    }
+
+    /// Stable 12-hex fingerprint of the built-in capture scrubber version plus
+    /// `[capture].scrub`. Independent of thresholds, mutes, and `[classify.*]` so
+    /// routine analysis edits never prompt a store migration.
+    pub fn scrub_fingerprint(&self) -> &str {
+        &self.scrub_fingerprint
     }
 
     /// Is this endpoint config-bearing under the current ruleset?
@@ -1180,6 +1231,20 @@ impl Ruleset {
             .map(|(name, value)| format!("{name} = {value}"))
             .join(", ");
         lines.push(format!("thresholds in force: {thresholds}"));
+        if self.capture.scrub.is_empty() {
+            lines.push(format!(
+                "capture scrub: {} (policy v{})",
+                self.scrub_fingerprint,
+                crate::scrub::SCRUB_POLICY_VERSION
+            ));
+        } else {
+            lines.push(format!(
+                "capture scrub: {} (policy v{}, scrub [{}])",
+                self.scrub_fingerprint,
+                crate::scrub::SCRUB_POLICY_VERSION,
+                self.capture.scrub.join(" ")
+            ));
+        }
         if !self.output.redact.is_empty() {
             lines.push(format!(
                 "redacted in reports: [{}] plus opaque values >= {} chars",
@@ -1232,6 +1297,10 @@ pub fn parse_ymd(s: &str) -> Option<(u16, u8, u8)> {
 /// (Reasoned: RFC 7519 compact JWS encodes a JSON header `{"...` as `eyJ...`
 /// across three base64url segments with no `/`, `+`, or `=`) catches bearer
 /// tokens without redacting scheme-less URLs or long hostnames.
+pub(crate) fn is_opaque_secret_str(value: &str, min_len: usize) -> bool {
+    is_opaque_secret(value, min_len)
+}
+
 fn is_opaque_secret(value: &str, min_len: usize) -> bool {
     if value.len() < min_len {
         return false;

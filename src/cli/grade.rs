@@ -1,5 +1,6 @@
 //! `grade`: settle recorded predictions against the log, and print the track record.
 
+use std::collections::BTreeMap;
 use std::process::ExitCode;
 
 use super::corpus::SnapshotCorpus;
@@ -104,6 +105,7 @@ pub(crate) fn run(args: GradeArgs, global: GlobalArgs) -> ExitCode {
         .collect();
     let mut history_acc =
         need_history.then(|| uniscope::history::HistoryAccumulator::new(&ruleset));
+    let mut withheld_union: BTreeMap<String, Vec<String>> = BTreeMap::new();
     let mut now_ms: Option<u64> = None;
     let mut clocked_snapshots = 0usize;
 
@@ -137,10 +139,15 @@ pub(crate) fn run(args: GradeArgs, global: GlobalArgs) -> ExitCode {
             } else {
                 None
             };
-            (snapshot.collected_at_ms, extracted, projected)
+            let withheld = if need_history {
+                snapshot.withheld
+            } else {
+                BTreeMap::new()
+            };
+            (snapshot.collected_at_ms, extracted, projected, withheld)
         },
         |batch| {
-            for (collected_at_ms, extracted, projected) in batch {
+            for (collected_at_ms, extracted, projected, withheld) in batch {
                 if let Some(ms) = collected_at_ms {
                     now_ms = Some(now_ms.map_or(ms, |prev| prev.max(ms)));
                     clocked_snapshots += 1;
@@ -152,6 +159,14 @@ pub(crate) fn run(args: GradeArgs, global: GlobalArgs) -> ExitCode {
                 }
                 if let (Some(h_acc), Some(proj)) = (history_acc.as_mut(), projected) {
                     h_acc.push(proj);
+                }
+                for (surf, paths) in withheld {
+                    let slot = withheld_union.entry(surf).or_default();
+                    for p in paths {
+                        if !slot.contains(&p) {
+                            slot.push(p);
+                        }
+                    }
                 }
             }
         },
@@ -192,9 +207,21 @@ pub(crate) fn run(args: GradeArgs, global: GlobalArgs) -> ExitCode {
     if let Some(h_acc) = history_acc {
         if clocked_snapshots >= 2 {
             let hist = h_acc.finish();
-            uniscope::grade::verify_claims(&mut all, Some(&hist), clocked_snapshots);
+            uniscope::grade::verify_claims_with_withheld(
+                &mut all,
+                Some(&hist),
+                clocked_snapshots,
+                &ruleset,
+                Some(&withheld_union),
+            );
         } else {
-            uniscope::grade::verify_claims(&mut all, None, clocked_snapshots);
+            uniscope::grade::verify_claims_with_withheld(
+                &mut all,
+                None,
+                clocked_snapshots,
+                &ruleset,
+                Some(&withheld_union),
+            );
         }
     }
     let lifetime = uniscope::grade::Tally::of(&all);

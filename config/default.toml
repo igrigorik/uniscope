@@ -13,6 +13,7 @@
 #   [[quiet]]    — what you do not want to hear about
 #   [thresholds] — what counts as bad
 #   [retention]  — default horizons for `uniscope prune` (nothing auto-deletes)
+#   [capture]    — extra fields scrubbed before writing snapshots or events to disk
 #   [output]     — values that must never be printed
 #   [classify.*] — what counts as configuration at all (you should rarely touch)
 
@@ -291,33 +292,43 @@ events = "365d"
 
 
 # ---------------------------------------------------------------------------
+# [capture] — additional fields scrubbed before writing snapshots or events.
+#
+# Built-in capture scrubbing (I21a) always strips known credential fields (`x_*`
+# secrets, passwords, passphrases, PSKs, tokens, PINs, qualified `*_key`
+# secrets, inline VPN config blobs, and PEM/WireGuard/URL-credential/JWT secret
+# shapes) before any snapshot or event reaches disk.
+#
+# Add bare field globs (e.g. `"snmp_*"`) or `<surface>[*].<path>` globs (e.g.
+# `"stat_health[*].isp_name"`) under `scrub` to strip extra fields for local
+# privacy or newly introduced vendor fields. Rules are strictly additive and
+# refuse patterns that match structural row-join keys (`_id`, `mac`, `port_idx`,
+# `key`, `name`). After adding a pattern, run `uniscope migrate` (preview with
+# `--dry-run`) to purge newly matched fields from existing artifacts on disk.
+[capture]
+scrub = []
+
+
+# ---------------------------------------------------------------------------
 # [output] — values that must never be printed in a report.
 #
-# Exclude-mode classification (below) means a device's whole object is
-# configuration unless listed as telemetry, which admits secret-bearing
-# vendor fields. An exhaustive redactor over an unversioned vendor object is
-# a standing leak the moment the vendor adds a key (I21), so redaction has
-# two independent arms:
+# Built-in capture scrubbing (`[capture]`, I21a) strips known credential fields
+# before they reach disk. `[output]` is the independent report-time backstop for
+# anything that remains on disk (such as non-credential `*key*` fields or an
+# unrecognized vendor field carrying a long opaque token):
 #
-#   1. `redact` — name patterns covering the families the vendor uses today.
+#   1. `redact` — name patterns covering secret-adjacent families.
 #   2. `opaque_min_len` — a NAME-INDEPENDENT backstop: any value that is a long
 #      opaque hex/base64 run is withheld regardless of its field name, and the
 #      check recurses into objects and arrays so a key nested under a benign
-#      name is caught too. This is the arm that survives a key we have never
-#      seen. Both base64 alphabets are accepted (`-_` and `+/=`).
+#      name is caught too (`uniscope doctor` also checks stored projections
+#      against this floor as a canary). Both base64 alphabets are accepted
+#      (`-_` and `+/=`).
 #
-# The CHANGE is always still reported; only the value is withheld. Measured
-# against the live corpus: these patterns match 16 of 312 field names (all
-# secret-adjacent or harmless to withhold), and the length floor of 48 catches
-# `syslog_key` (64 chars, present on 7 of 7 devices) with zero false positives.
-# The floor sits above Mongo-object-id length (24) on purpose, so `_id` and
-# `*_network_id` values — which you need to read — stay visible.
-#
-# Residuals, stated rather than hidden. Two remain: a SHORT secret in an
-# oddly-named field still prints (the backstop needs length to be confident),
-# and a secret that is not hex or base64 — a passphrase of ordinary words —
-# has no shape to detect and depends entirely on arm 1. Add a pattern here if
-# you find either.
+# For fields that survive capture and hit `[output]`, the CHANGE is still
+# reported while the value is withheld. Fields stripped at capture never enter
+# snapshots or diffs at all (their path names are recorded in each snapshot's
+# `withheld` summary).
 [output]
 redact = [
   "x_*",           # the vendor's own secret-naming convention
