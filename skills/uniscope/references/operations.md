@@ -18,7 +18,7 @@ uniscope doctor (v1.0.0)
 | `config` | Whether the ruleset loads, and the fingerprint of the one in force. `(embedded default)` means no overlay file was found |
 | `credentials` | Whether an API key is available, and from where. The key is never printed |
 | `log` | For one site: its snapshot count and newest snapshot, anomalies found in the store, and how far the event log reaches. With several sites and no `--site`, it warns and lists their names instead |
-| `collector` | For the same site: whether recent `collect` runs succeeded. If they have been failing it says since when, for which mode, and the last error. With several sites and no `--site` this check is left out, so name the site |
+| `collector` | For the same site: whether recent `collect` runs succeeded. If they have been failing it says since when, for which mode, and the last error. Under `--json`, `details.modes` reports each recorded mode (`snapshot`, `events`, etc.) independently even when healthy. With several sites and no `--site` this check is left out, so name the site |
 | `controller` | Only when `--controller` (with an explicit URL, or bare `--controller` to use `[controller].url` from `config.toml`) or `UNIFI_CONTROLLER` is given: whether it answers and the key can list sites |
 
 Each line is `[OK]`, `[WARN]` or `[FAIL]`. `doctor` exits `0` when nothing failed and `1` otherwise. It reads the local log, and contacts nothing unless `--controller` or `UNIFI_CONTROLLER` is given (even when `[controller].url` is set in `config.toml`).
@@ -122,6 +122,19 @@ uniscope prune --keep-transitions --apply
 ```
 
 `prune` anchors its age cutoffs on the newest readable clocked snapshot rather than the host wall clock (so a clock jump cannot wipe a log), always keeps at least the two newest readable clocked snapshots, verifies candidate archives on disk so corrupt/clockless/temp-file evidence stays untouched, removes only monthly event archives whose entire UTC month precedes the cutoff (leaving active `events/all.jsonl` intact), and protects snapshots inside `ledger.jsonl` prediction windows unless `--allow-ledger-loss` is passed. Set `[retention]` in `config.toml` if you want default horizons other than `365d`.
+
+## Exporting to OpenTelemetry and dashboards
+
+`uniscope` has no outbound push path — its network surface is closed to read-only controller fetches. If you want continuous dashboards or OpenTelemetry (OTLP) export into OpenObserve, Grafana, Honeycomb, Datadog, or an existing collector, pair `uniscope` with an off-the-shelf observability agent (just as mutations belong to the Console UI, Terraform, or `unifi-mcp`):
+
+| Goal | Recommended tool | Notes |
+|---|---|---|
+| Continuous UniFi hardware dashboards | [`unpoller`](https://unpoller.com/) | Purpose-built for Prometheus, InfluxDB, Loki, and Grafana dashboards directly from UniFi |
+| Shipping `uniscope` findings, snapshot gauges, collector health, and events to OTLP | [Vector](https://vector.dev/) | Single binary (`exec` + `file` → `opentelemetry` sink); handles `check`/`doctor` exit code `1`, TLS, auth headers, batching, and retries (Measured on Vector `0.63.0`) |
+| Metrics-only snapshot export to OTLP | [Telegraf](https://www.influxdata.com/time-series-platform/telegraf/) | `inputs.exec` + `json_v2` → `outputs.opentelemetry` on `inspect all --json` (Measured on Telegraf `1.40.4`; `inputs.exec` treats exit `1` as an error, so use Vector if you also want `check` or `doctor`) |
+| Event-log forwarding only | OpenTelemetry Collector (`otelcol-contrib`) | `receivers.filelog` over `events/all.jsonl` (or poll `uniscope inspect events --after-ms <MS> --json` for rendered messages and rolled `.jsonl.zst` archives) |
+
+Best-effort starter configs live in the repository under `contrib/otel/vector.yaml` (OTLP/HTTP metrics + logs, verified on Vector `0.63.0`) and `contrib/otel/telegraf.conf` (metrics-only snapshot export, verified on Telegraf `1.40.4`). Credentials are already stripped before storage under `[capture]`; add any extra site-specific redaction in `[capture].scrub` or your collector pipeline before shipping off-host.
 
 ## Compatibility
 

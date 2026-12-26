@@ -802,6 +802,8 @@ pub(crate) enum InspectView {
     Ports,
     Clients,
     Wan,
+    All,
+    Events,
 }
 
 impl InspectView {
@@ -813,6 +815,8 @@ impl InspectView {
             InspectView::Ports => "ports",
             InspectView::Clients => "clients",
             InspectView::Wan => "wan",
+            InspectView::All => "all",
+            InspectView::Events => "events",
         }
     }
 }
@@ -821,10 +825,11 @@ impl InspectView {
 #[command(after_help = cli_footer!(
     examples: [
         "uniscope inspect radios",
-        "uniscope inspect clients --limit 20",
+        "uniscope inspect all --json",
+        "uniscope inspect events --since 24h --limit 20",
         "uniscope inspect neighbors --device \"Office AP\"",
     ],
-    exit_0: "rendered selected view from newest snapshot",
+    exit_0: "rendered selected view from local store",
     exit_1: "(unused)",
     exit_2: "could not run: bad arguments, inapplicable flag, unknown --device, or empty log"
 ))]
@@ -836,13 +841,21 @@ pub(crate) struct InspectArgs {
     #[arg(value_name = "VIEW")]
     pub(crate) view: InspectView,
 
-    /// Filter rows by device MAC or name (not on `wlans`/`wan`).
+    /// Filter rows by device MAC or name (not on `wlans`/`wan`/`all`/`events`).
     #[arg(long, value_name = "MAC|NAME")]
     pub(crate) device: Option<String>,
 
-    /// Filter rows by RF band `ng`, `na`, or `6e` (not on `ports`/`wan`).
+    /// Filter rows by RF band `ng`, `na`, or `6e` (not on `ports`/`wan`/`all`/`events`).
     #[arg(long, value_name = "BAND")]
     pub(crate) band: Option<String>,
+
+    /// Window back from newest event/poll clock, e.g. `24h`, `7d` (`events` only).
+    #[arg(long, value_name = "DURATION")]
+    pub(crate) since: Option<String>,
+
+    /// Keep events strictly after UTC epoch milliseconds (`events` only).
+    #[arg(long, value_name = "MS")]
+    pub(crate) after_ms: Option<u64>,
 
     /// Cap displayed rows (total matching count is still shown).
     #[arg(long, value_name = "N")]
@@ -2137,9 +2150,9 @@ mod tests {
     fn cli_contract_enforces_line_width_value_names_examples_and_exit_codes() {
         const MAX_HELP_COLS: usize = 108;
         const ALLOWED_VALUE_NAMES: &[&str] = &[
-            "BAND", "DURATION", "ENTITY", "FILE", "FILTER", "ID", "MAC", "MAC|NAME", "METRIC", "N",
-            "NAME", "PATH", "PLATFORM", "RULE", "SECS", "SEVERITY", "SITE", "STAT", "STATUS",
-            "SUBJECT", "SURFACE", "TEXT", "URL", "VALUE", "VIEW",
+            "BAND", "DURATION", "ENTITY", "FILE", "FILTER", "ID", "MAC", "MAC|NAME", "METRIC",
+            "MS", "N", "NAME", "PATH", "PLATFORM", "RULE", "SECS", "SEVERITY", "SITE", "STAT",
+            "STATUS", "SUBJECT", "SURFACE", "TEXT", "URL", "VALUE", "VIEW",
         ];
 
         fn audit_command(cmd: &mut clap::Command, path: &str) {

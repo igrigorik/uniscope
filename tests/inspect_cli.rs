@@ -988,3 +988,317 @@ fn inspect_ports_and_clients_surface_peer_oui_and_switch_port_joins() {
 
     fs::remove_dir_all(&dir).ok();
 }
+
+#[test]
+fn inspect_all_bundles_all_six_views_matches_individual_json_and_marks_partial_absence() {
+    let dir = scratch("inspect-all");
+    let full_responses = fixture_all_surfaces();
+    append_snapshot(&dir, "default", full_responses.clone(), 1_787_500_000_000);
+
+    let (code, all_out, all_err) = run_inspect(&dir, &["all", "--json"]);
+    assert_eq!(code, Some(0), "stderr: {all_err}");
+    let all_json: Value = serde_json::from_str(&all_out).expect("valid JSON");
+    assert_eq!(all_json["schema"], 1);
+    assert_eq!(all_json["view"], "all");
+    assert_eq!(all_json["site"], "default");
+    assert_eq!(all_json["collected_at_ms"], 1_787_500_000_000u64);
+
+    // Every bundled section matches the corresponding individual `inspect <view> --json`
+    // payload field-for-field.
+    for view in ["radios", "neighbors", "wlans", "ports", "clients", "wan"] {
+        let (vcode, vout, verr) = run_inspect(&dir, &[view, "--json"]);
+        assert_eq!(vcode, Some(0), "view {view}: {verr}");
+        let vjson: Value = serde_json::from_str(&vout).expect("valid JSON");
+        let sec = &all_json[view];
+        assert_eq!(
+            sec["surface_absent"], vjson["surface_absent"],
+            "view {view}"
+        );
+        assert_eq!(sec["total_rows"], vjson["total_rows"], "view {view}");
+        if view == "wan" {
+            assert_eq!(sec["health"], vjson["health"], "view {view}");
+        } else {
+            assert_eq!(sec["rows"], vjson["rows"], "view {view}");
+        }
+        if view == "ports" {
+            assert_eq!(
+                sec["devices_without_port_table"],
+                vjson["devices_without_port_table"]
+            );
+        }
+    }
+
+    // `--limit 1` caps rows per section while keeping `total_rows` truthful.
+    let (lcode, lout, lerr) = run_inspect(&dir, &["all", "--limit", "1", "--json"]);
+    assert_eq!(lcode, Some(0), "{lerr}");
+    let ljson: Value = serde_json::from_str(&lout).expect("valid JSON");
+    assert_eq!(ljson["radios"]["rows"].as_array().unwrap().len(), 1);
+    assert!(ljson["radios"]["total_rows"].as_u64().unwrap() > 1);
+    assert_eq!(ljson["clients"]["rows"].as_array().unwrap().len(), 1);
+
+    // Human mode renders one header plus all six section banners.
+    let (hcode, hout, herr) = run_inspect(&dir, &["all", "--limit", "1"]);
+    assert_eq!(hcode, Some(0), "{herr}");
+    assert!(hout.contains("view: all"), "{hout}");
+    for banner in [
+        "=== radios ===",
+        "=== neighbors ===",
+        "=== wlans ===",
+        "=== ports ===",
+        "=== clients ===",
+        "=== wan ===",
+    ] {
+        assert!(hout.contains(banner), "missing {banner} in:\n{hout}");
+    }
+
+    // Inapplicable flags on `all` and snapshot views exit 2 without stdout.
+    for bad_args in [
+        vec!["all", "--device", "device-1"],
+        vec!["all", "--band", "na"],
+        vec!["all", "--since", "24h"],
+        vec!["all", "--after-ms", "1000"],
+        vec!["radios", "--since", "24h"],
+        vec!["radios", "--after-ms", "1000"],
+    ] {
+        let (bcode, bout, berr) = run_inspect(&dir, &bad_args);
+        assert_eq!(bcode, Some(2), "args {bad_args:?}: {berr}");
+        assert!(bout.is_empty(), "args {bad_args:?}: {bout}");
+    }
+
+    // Partial snapshot: absent `stat_rogueap` + `stat_health` mark ONLY those
+    // sections absent while present surfaces remain populated (Rule 3 / 3a).
+    let partial_dir = scratch("inspect-all-partial");
+    let mut partial = full_responses;
+    partial.remove("stat_rogueap");
+    partial.remove("stat_health");
+    append_snapshot(&partial_dir, "default", partial, 1_787_500_000_000);
+    let (pcode, pout, perr) = run_inspect(&partial_dir, &["all", "--json"]);
+    assert_eq!(pcode, Some(0), "{perr}");
+    let pjson: Value = serde_json::from_str(&pout).expect("valid JSON");
+    assert_eq!(pjson["radios"]["surface_absent"], false);
+    assert!(pjson["radios"]["total_rows"].as_u64().unwrap() > 0);
+    assert_eq!(pjson["neighbors"]["surface_absent"], true);
+    assert_eq!(pjson["neighbors"]["total_rows"], 0);
+    assert_eq!(pjson["neighbors"]["rows"], json!([]));
+    assert_eq!(pjson["wan"]["surface_absent"], true);
+    assert!(pjson["wan"]["health"].is_null());
+
+    fs::remove_dir_all(&dir).ok();
+    fs::remove_dir_all(&partial_dir).ok();
+}
+
+#[test]
+fn inspect_events_reads_archives_and_active_feed_filters_windows_and_preserves_gaps_and_hygiene() {
+    let dir = scratch("inspect-events");
+    let site_dir = dir.join("sites").join("default");
+    let events_dir = site_dir.join("events");
+    let archive_dir = events_dir.join("archive");
+    fs::create_dir_all(&archive_dir).unwrap();
+
+    // 1. Events-only site with NO snapshots and NO `all.jsonl` yet -> surface_absent=true.
+    let (acode, aout, aerr) = run_inspect(&dir, &["events", "--json"]);
+    assert_eq!(acode, Some(0), "{aerr}");
+    let ajson: Value = serde_json::from_str(&aout).expect("valid JSON");
+    assert_eq!(ajson["surface_absent"], true);
+    assert_eq!(ajson["total_rows"], 0);
+    assert_eq!(ajson["rows"], json!([]));
+
+    // 2. Populate closed July 2026 archive (`2026-07.jsonl.zst`) + active August `all.jsonl`.
+    // Include:
+    // - archived event in July
+    // - boundary duplicate ID present in both archive and active feed (must dedupe!)
+    // - active roam event with template parameters + unreferenced secret key + control chars
+    // - closed older gap + open recent gap + malformed line + unrecognized archive file
+    let jul_ts = 1_784_000_000_000u64; // 2026-07-14T03:33:20Z
+    let aug_old_ts = 1_786_000_000_000u64; // 2026-08-06T07:06:40Z
+    let aug_new_ts = 1_786_100_000_000u64; // 2026-08-07T10:53:20Z (~27.8h later)
+    let poll_ts = aug_new_ts + 2 * 3_600_000; // polled 2h AFTER newest event
+
+    let jul_event = json!({
+        "surface": "all",
+        "id": "ev-jul-1",
+        "ts_ms": jul_ts,
+        "synced_at_ms": jul_ts + 1000,
+        "record": {
+            "id": "ev-jul-1",
+            "key": "EVT_AP_Restarted",
+            "category": "SYSTEM",
+            "severity": "MEDIUM",
+            "title_raw": "AP Restarted",
+            "message_raw": "{DEVICE} restarted unexpectedly",
+            "parameters": {
+                "DEVICE": {"id": "02:00:00:00:01:e8", "name": "Office AP"}
+            }
+        }
+    });
+    let dup_event = json!({
+        "surface": "all",
+        "id": "ev-dup-1",
+        "ts_ms": aug_old_ts,
+        "synced_at_ms": aug_old_ts + 1000,
+        "record": {
+            "id": "ev-dup-1",
+            "key": "WAN_LATENCY",
+            "category": "INTERNET",
+            "severity": "HIGH",
+            "title_raw": "High Latency",
+            "message_raw": "High latency on {DEVICE} ({MISSING_PARAM})",
+            "parameters": {
+                "DEVICE": {"id": "02:00:00:00:09:01", "name": "Gateway"}
+            }
+        }
+    });
+    let roam_event = json!({
+        "surface": "all",
+        "id": "ev-roam-1",
+        "ts_ms": aug_new_ts,
+        "synced_at_ms": poll_ts,
+        "record": {
+            "id": "ev-roam-1",
+            "key": "CLIENT_ROAMED_2",
+            "category": "CLIENT",
+            "severity": "LOW",
+            "target": "CLIENT",
+            "message_raw": "{CLIENT} roamed from {DEVICE_FROM} to {DEVICE_TO}",
+            "parameters": {
+                "CLIENT": {"id": "02:00:00:00:18:6a", "name": "bad\x1b[31mclient"},
+                "DEVICE_FROM": {"id": "02:00:00:00:04:a2", "name": "AP-A"},
+                "DEVICE_TO": {"id": "02:00:00:00:01:e8", "name": "AP-B"},
+                "WLAN": {"id": "w1", "name": "HomeWifi"},
+                "x_passphrase": {"name": "TOPSECRET_PSK_NEVER_ECHO"}
+            }
+        }
+    });
+    let old_gap = json!({
+        "surface": "all",
+        "gap": {"from_ms": jul_ts + 10, "to_ms": jul_ts + 20, "detected_at_ms": jul_ts + 30}
+    });
+    let recent_gap = json!({
+        "surface": "all",
+        "gap": {"from_ms": aug_new_ts + 10, "to_ms": Value::Null, "detected_at_ms": poll_ts}
+    });
+
+    let jul_bytes = format!("{jul_event}\n{dup_event}\n");
+    let compressed = zstd::stream::encode_all(jul_bytes.as_bytes(), 3).unwrap();
+    fs::write(archive_dir.join("2026-07.jsonl.zst"), compressed).unwrap();
+    // Unrecognized file in archive/ must count toward `anomalies`.
+    fs::write(archive_dir.join("stray.bin"), b"junk").unwrap();
+
+    fs::write(
+        events_dir.join("all.jsonl"),
+        format!("{dup_event}\n{old_gap}\n{{corrupt json\n{roam_event}\n{recent_gap}\n"),
+    )
+    .unwrap();
+    fs::write(
+        events_dir.join("cursor.json"),
+        json!({
+            "surface": "all",
+            "high_water_ts_ms": aug_new_ts,
+            "ids_at_high_water": ["ev-roam-1"],
+            "last_synced_at_ms": poll_ts
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    // Pre-v6 / unstamped event artifacts must be refused by the SCHEMA 6 gate.
+    let (ucode, uout, uerr) = run_inspect(&dir, &["events", "--json"]);
+    assert_eq!(ucode, Some(2), "expected schema gate refusal: {uerr}");
+    assert!(uout.is_empty(), "{uout}");
+    assert!(uerr.contains("migrate"), "{uerr}");
+
+    // Stamp the site store at current SCHEMA so read verbs accept it.
+    let rs = Ruleset::embedded().expect("shipped default parses");
+    uniscope::log::write_store_stamp(
+        &site_dir,
+        &uniscope::log::StoreStamp {
+            schema: SCHEMA,
+            scrub_fingerprint: rs.scrub_fingerprint().to_string(),
+        },
+    )
+    .unwrap();
+
+    // Unfiltered read spans archive + active, deduplicates `ev-dup-1`, sorts newest-first,
+    // preserves both gaps and both anomalies (malformed line + stray archive file),
+    // renders templates without echoing unreferenced secrets.
+    let (code, out, err) = run_inspect(&dir, &["events", "--json"]);
+    assert_eq!(code, Some(0), "{err}");
+    assert!(
+        !out.contains("TOPSECRET_PSK_NEVER_ECHO"),
+        "secret parameter leaked:\n{out}"
+    );
+    let parsed: Value = serde_json::from_str(&out).expect("valid JSON");
+    assert_eq!(parsed["surface_absent"], false);
+    assert_eq!(parsed["archives_read"], 1);
+    assert_eq!(parsed["anomalies"], 2);
+    assert_eq!(parsed["gaps"].as_array().unwrap().len(), 2);
+    assert_eq!(parsed["total_rows"], 3);
+    assert_eq!(parsed["oldest_ts_ms"], jul_ts);
+    assert_eq!(parsed["newest_ts_ms"], aug_new_ts);
+    assert_eq!(parsed["last_polled_ms"], poll_ts);
+    let rows = parsed["rows"].as_array().unwrap();
+    assert_eq!(rows[0]["id"], "ev-roam-1");
+    assert_eq!(rows[0]["device_from"], "AP-A");
+    assert_eq!(rows[0]["device_to"], "AP-B");
+    assert_eq!(rows[0]["client_mac"], "02:00:00:00:18:6a");
+    assert_eq!(rows[0]["wlan"], "HomeWifi");
+    assert_eq!(rows[1]["id"], "ev-dup-1");
+    assert_eq!(
+        rows[1]["message"],
+        "High latency on Gateway ({MISSING_PARAM})"
+    );
+    assert_eq!(rows[2]["id"], "ev-jul-1");
+    assert_eq!(rows[2]["device"], "Office AP");
+    assert_eq!(rows[2]["device_mac"], "02:00:00:00:01:e8");
+
+    // `--since 3h` anchors on `poll_ts` (2h after `aug_new_ts`), keeping ONLY `ev-roam-1`
+    // and skipping the July archive (`archives_read == 0`)!
+    let (scode, sout, serr) = run_inspect(&dir, &["events", "--since", "3h", "--json"]);
+    assert_eq!(scode, Some(0), "{serr}");
+    let sjson: Value = serde_json::from_str(&sout).expect("valid JSON");
+    assert_eq!(sjson["anchor_ms"], poll_ts);
+    assert_eq!(sjson["archives_read"], 0);
+    assert_eq!(sjson["total_rows"], 1);
+    assert_eq!(sjson["rows"][0]["id"], "ev-roam-1");
+    // Only the recent open gap overlaps `[poll_ts - 3h, +inf)`.
+    assert_eq!(sjson["gaps"].as_array().unwrap().len(), 1);
+    assert!(sjson["gaps"][0]["to_ms"].is_null());
+
+    // `--since 1h` anchored on `poll_ts` (2h after newest event) returns 0 events
+    // (quiet window since last event, NOT mis-anchored on stale event time!).
+    let (qcode, qout, qerr) = run_inspect(&dir, &["events", "--since", "1h", "--json"]);
+    assert_eq!(qcode, Some(0), "{qerr}");
+    let qjson: Value = serde_json::from_str(&qout).expect("valid JSON");
+    assert_eq!(qjson["total_rows"], 0);
+
+    // `--after-ms <aug_old_ts>` strictly excludes `aug_old_ts` and returns only `ev-roam-1`.
+    let after_str = aug_old_ts.to_string();
+    let (fcode, fout, ferr) = run_inspect(&dir, &["events", "--after-ms", &after_str, "--json"]);
+    assert_eq!(fcode, Some(0), "{ferr}");
+    let fjson: Value = serde_json::from_str(&fout).expect("valid JSON");
+    assert_eq!(fjson["archives_read"], 0);
+    assert_eq!(fjson["total_rows"], 1);
+    assert_eq!(fjson["rows"][0]["id"], "ev-roam-1");
+
+    // Human mode prints gaps + anomalies + escapes ANSI control sequences.
+    let (hcode, hout, herr) = run_inspect(&dir, &["events", "--limit", "2"]);
+    assert_eq!(hcode, Some(0), "{herr}");
+    assert!(!hout.contains('\x1b'), "ANSI escape leaked:\n{hout}");
+    assert!(hout.contains("2 gap(s), 2 anomaly(s)"), "{hout}");
+    assert!(hout.contains("gap:"), "{hout}");
+    assert!(hout.contains("showing 2 of 3 event(s)"), "{hout}");
+
+    // Bad flag combinations exit 2 without stdout.
+    for bad_args in [
+        vec!["events", "--since", "24h", "--after-ms", "1000"],
+        vec!["events", "--since", "notaduration"],
+        vec!["events", "--device", "Office AP"],
+        vec!["events", "--band", "na"],
+    ] {
+        let (bcode, bout, berr) = run_inspect(&dir, &bad_args);
+        assert_eq!(bcode, Some(2), "args {bad_args:?}: {berr}");
+        assert!(bout.is_empty(), "args {bad_args:?}: {bout}");
+    }
+
+    fs::remove_dir_all(&dir).ok();
+}

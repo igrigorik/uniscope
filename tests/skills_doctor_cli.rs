@@ -1869,3 +1869,122 @@ fn collect_json_emits_structured_summary_on_success_and_runtime_failure_without_
 
     fs::remove_dir_all(&dir).ok();
 }
+
+#[test]
+fn doctor_json_reports_per_mode_summaries_when_healthy_and_across_high_frequency_runs() {
+    let dir = scratch("doctor-modes");
+    let data_dir = dir.join("data");
+    let t0 = 1_770_000_000_000u64;
+    let minute = 60_000u64;
+    append_snapshot(&data_dir, "default", t0);
+
+    // 1. Healthy site where 60 `events` runs push the earlier `snapshot` run out
+    // of the global 50-run `recent` slice. `details.modes` must still carry both.
+    let mut runs: Vec<(u64, &str, bool, Option<&str>)> = vec![(t0, "snapshot", true, None)];
+    for i in 1..=60u64 {
+        runs.push((t0 + i * minute, "events", true, None));
+    }
+    write_runs(&data_dir, &runs);
+    let out = bin()
+        .args(["doctor", "--json", "--data-dir", data_dir.to_str().unwrap()])
+        .env("UNIFI_API_KEY", "test-key")
+        .output()
+        .expect("runs");
+    assert_eq!(out.status.code(), Some(0));
+    let report: Value = serde_json::from_slice(&out.stdout).expect("json");
+    let collector = report["checks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["name"] == "collector")
+        .expect("collector check");
+    assert_eq!(collector["status"], "ok");
+    let modes = &collector["details"]["modes"];
+    assert_eq!(modes["snapshot"]["recorded_runs"], 1);
+    assert_eq!(modes["snapshot"]["recent_runs"], 1);
+    assert_eq!(modes["snapshot"]["recent_failed"], 0);
+    assert_eq!(modes["snapshot"]["consecutive_failures"], 0);
+    assert_eq!(modes["snapshot"]["last_run_ms"], t0);
+    assert_eq!(modes["snapshot"]["last_run_ok"], true);
+    assert_eq!(modes["snapshot"]["ever_succeeded"], true);
+    assert_eq!(modes["snapshot"]["last_success_ms"], t0);
+    assert!(modes["snapshot"]["last_error"].is_null());
+
+    assert_eq!(modes["events"]["recorded_runs"], 60);
+    assert_eq!(modes["events"]["recent_runs"], 50);
+    assert_eq!(modes["events"]["recent_failed"], 0);
+    assert_eq!(modes["events"]["consecutive_failures"], 0);
+    assert_eq!(modes["events"]["last_run_ms"], t0 + 60 * minute);
+    assert_eq!(modes["events"]["last_run_ok"], true);
+
+    // 2. Two `snapshot` failures while `events` keeps succeeding: per-mode
+    // summaries distinguish failing `snapshot` from healthy `events`.
+    let fail_runs = vec![
+        (t0, "snapshot", true, None),
+        (t0 + minute, "snapshot", false, Some("HTTP 502")),
+        (t0 + 2 * minute, "snapshot", false, Some("HTTP 503")),
+        (t0 + 3 * minute, "events", true, None),
+    ];
+    write_runs(&data_dir, &fail_runs);
+    let out2 = bin()
+        .args(["doctor", "--json", "--data-dir", data_dir.to_str().unwrap()])
+        .env("UNIFI_API_KEY", "test-key")
+        .output()
+        .expect("runs");
+    assert_eq!(out2.status.code(), Some(1));
+    let report2: Value = serde_json::from_slice(&out2.stdout).expect("json");
+    let c2 = report2["checks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["name"] == "collector")
+        .unwrap();
+    assert_eq!(
+        c2["details"]["modes"]["snapshot"]["consecutive_failures"],
+        2
+    );
+    assert_eq!(c2["details"]["modes"]["snapshot"]["recent_failed"], 2);
+    assert_eq!(c2["details"]["modes"]["snapshot"]["last_run_ok"], false);
+    assert_eq!(c2["details"]["modes"]["snapshot"]["last_success_ms"], t0);
+    assert_eq!(c2["details"]["modes"]["snapshot"]["last_error"], "HTTP 503");
+    assert_eq!(c2["details"]["modes"]["events"]["consecutive_failures"], 0);
+    assert_eq!(c2["details"]["modes"]["events"]["last_run_ok"], true);
+    assert!(c2["details"]["modes"]["events"]["last_error"].is_null());
+
+    // 3. A wider `snapshot+events` success clears `snapshot`'s `consecutive_failures`
+    // and advances its `last_success_ms` while `last_run_ok` stays faithful to the
+    // exact `snapshot` run, and a never-succeeded mode keeps `ever_succeeded: false`
+    // with `last_success_ms: null`.
+    let mut covered = fail_runs;
+    covered.push((t0 + 4 * minute, "snapshot+events", true, None));
+    covered.push((t0 + 5 * minute, "backfill", false, Some("HTTP 500")));
+    write_runs(&data_dir, &covered);
+    let out3 = bin()
+        .args(["doctor", "--json", "--data-dir", data_dir.to_str().unwrap()])
+        .env("UNIFI_API_KEY", "test-key")
+        .output()
+        .expect("runs");
+    assert_eq!(out3.status.code(), Some(1));
+    let report3: Value = serde_json::from_slice(&out3.stdout).expect("json");
+    let c3 = report3["checks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["name"] == "collector")
+        .unwrap();
+    assert_eq!(
+        c3["details"]["modes"]["snapshot"]["consecutive_failures"],
+        0
+    );
+    assert_eq!(c3["details"]["modes"]["snapshot"]["last_run_ok"], false);
+    assert_eq!(
+        c3["details"]["modes"]["snapshot"]["last_success_ms"],
+        t0 + 4 * minute
+    );
+    assert!(c3["details"]["modes"]["snapshot"]["last_error"].is_null());
+    assert_eq!(c3["details"]["modes"]["backfill"]["ever_succeeded"], false);
+    assert!(c3["details"]["modes"]["backfill"]["last_success_ms"].is_null());
+    assert_eq!(c3["details"]["modes"]["backfill"]["recent_failed"], 1);
+
+    fs::remove_dir_all(&dir).ok();
+}

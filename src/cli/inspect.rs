@@ -11,18 +11,22 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::process::ExitCode;
 
 use serde_json::{Value, json};
+use uniscope::events::{
+    EventLowerBound, EventStore, InspectedEvent, has_all_feed_on_disk, read_all_feed_since,
+    summarize_all_feed,
+};
 use uniscope::fields::{
     ChannelSetting, ClientRf, DeviceHealth, HealthSummary, NeighborBss, PortLink, PortPeer, Radio,
     WlanConfig, canonical_band, channel_freq_range_mhz_resolved, client_display_names, clients,
     device_display_names, devices, health, neighbors, port_peers, radios, ranges_overlap, wlans,
 };
-use uniscope::log::{Snapshot, SnapshotRef, iso_stamp};
+use uniscope::log::{SiteLock, Snapshot, SnapshotRef, iso_stamp};
 use uniscope::quiet::{fmt_utc_ms, sanitize_terminal};
 use uniscope::types::Mac;
 
 use super::corpus::SnapshotCorpus;
 use super::diag;
-use super::{GlobalArgs, InspectArgs, InspectView, SiteContext};
+use super::{GlobalArgs, InspectArgs, InspectView, SiteContext, parse_duration_ms};
 
 #[derive(Debug, Clone)]
 enum DeviceFilter {
@@ -286,6 +290,46 @@ fn emit_json(payload: &Value) -> ExitCode {
     }
 }
 
+enum RenderTarget<'a> {
+    Human { show_header: bool },
+    JsonEmit,
+    JsonCollect(&'a mut serde_json::Map<String, Value>),
+}
+
+impl RenderTarget<'_> {
+    fn is_json(&self) -> bool {
+        matches!(self, Self::JsonEmit | Self::JsonCollect(_))
+    }
+
+    fn show_header(&self) -> bool {
+        matches!(self, Self::Human { show_header: true })
+    }
+}
+
+fn finish_json(
+    target: RenderTarget<'_>,
+    latest: &SnapshotRef,
+    snapshot: &Snapshot,
+    site: &str,
+    view: InspectView,
+    surface_absent: bool,
+    fields: serde_json::Map<String, Value>,
+) -> ExitCode {
+    match target {
+        RenderTarget::JsonEmit => {
+            let mut obj = base_json(latest, snapshot, site, view, surface_absent);
+            obj.extend(fields);
+            emit_json(&Value::Object(obj))
+        }
+        RenderTarget::JsonCollect(out) => {
+            out.insert("surface_absent".to_string(), json!(surface_absent));
+            out.extend(fields);
+            ExitCode::SUCCESS
+        }
+        RenderTarget::Human { .. } => unreachable!("finish_json called for Human target"),
+    }
+}
+
 fn base_json(
     latest: &SnapshotRef,
     snapshot: &Snapshot,
@@ -393,28 +437,66 @@ fn validate_device_filter(
 }
 
 pub(crate) fn run(args: InspectArgs, global: GlobalArgs) -> ExitCode {
-    if args.device.is_some() && matches!(args.view, InspectView::Wlans | InspectView::Wan) {
+    if args.device.is_some()
+        && matches!(
+            args.view,
+            InspectView::Wlans | InspectView::Wan | InspectView::All | InspectView::Events
+        )
+    {
         diag!(
             "uniscope: --device does not apply to `inspect {}` ({})",
             args.view.as_str(),
             match args.view {
                 InspectView::Wlans => "WLANs are site-wide, not per-device",
-                _ => "WAN health is gateway/site-scoped",
+                InspectView::Wan => "WAN health is gateway/site-scoped",
+                InspectView::All => "`all` bundles site-wide and per-device views together",
+                _ => "event stream rows span site, client, and device records",
             }
         );
         return ExitCode::from(2);
     }
-    if args.band.is_some() && matches!(args.view, InspectView::Ports | InspectView::Wan) {
+    if args.band.is_some()
+        && matches!(
+            args.view,
+            InspectView::Ports | InspectView::Wan | InspectView::All | InspectView::Events
+        )
+    {
         diag!(
             "uniscope: --band does not apply to `inspect {}` ({})",
             args.view.as_str(),
             match args.view {
                 InspectView::Ports => "wired ports have no RF band",
-                _ => "WAN health has no RF band",
+                InspectView::Wan => "WAN health has no RF band",
+                InspectView::All => "`all` bundles RF and non-RF views together",
+                _ => "event stream rows are not band-indexed",
             }
         );
         return ExitCode::from(2);
     }
+    if (args.since.is_some() || args.after_ms.is_some()) && args.view != InspectView::Events {
+        diag!(
+            "uniscope: --since and --after-ms apply only to `inspect events`, not `inspect {}`",
+            args.view.as_str()
+        );
+        return ExitCode::from(2);
+    }
+    if args.since.is_some() && args.after_ms.is_some() {
+        diag!("uniscope: pass either --since or --after-ms, not both");
+        return ExitCode::from(2);
+    }
+    let since_ms = match args.since.as_deref() {
+        None => None,
+        Some(spec) => match parse_duration_ms(spec) {
+            Some(ms) => Some(ms),
+            None => {
+                diag!(
+                    "uniscope: invalid --since {:?} (expected e.g. `24h`, `7d`, `30m`)",
+                    sanitize_terminal(spec)
+                );
+                return ExitCode::from(2);
+            }
+        },
+    };
 
     let device_filter = match args.device.as_deref() {
         None => None,
@@ -441,6 +523,19 @@ pub(crate) fn run(args: InspectArgs, global: GlobalArgs) -> ExitCode {
         Ok(ctx) => ctx,
         Err(code) => return code,
     };
+
+    if args.view == InspectView::Events {
+        return render_events(
+            &data_dir,
+            &site,
+            args.since.as_deref(),
+            since_ms,
+            args.after_ms,
+            args.limit,
+            args.json,
+        );
+    }
+
     let newest = match SnapshotCorpus::load_newest(&data_dir, &site) {
         Ok(n) => n,
         Err(e) => {
@@ -468,6 +563,12 @@ pub(crate) fn run(args: InspectArgs, global: GlobalArgs) -> ExitCode {
         return code;
     }
 
+    let target = if args.json {
+        RenderTarget::JsonEmit
+    } else {
+        RenderTarget::Human { show_header: true }
+    };
+
     match args.view {
         InspectView::Radios => render_radios(
             &latest,
@@ -476,7 +577,7 @@ pub(crate) fn run(args: InspectArgs, global: GlobalArgs) -> ExitCode {
             device_filter.as_ref(),
             band_filter,
             args.limit,
-            args.json,
+            target,
         ),
         InspectView::Neighbors => render_neighbors(
             &latest,
@@ -485,23 +586,18 @@ pub(crate) fn run(args: InspectArgs, global: GlobalArgs) -> ExitCode {
             device_filter.as_ref(),
             band_filter,
             args.limit,
-            args.json,
+            target,
         ),
-        InspectView::Wlans => render_wlans(
-            &latest,
-            &snapshot,
-            &site,
-            band_filter,
-            args.limit,
-            args.json,
-        ),
+        InspectView::Wlans => {
+            render_wlans(&latest, &snapshot, &site, band_filter, args.limit, target)
+        }
         InspectView::Ports => render_ports(
             &latest,
             &snapshot,
             &site,
             device_filter.as_ref(),
             args.limit,
-            args.json,
+            target,
         ),
         InspectView::Clients => render_clients(
             &latest,
@@ -510,9 +606,11 @@ pub(crate) fn run(args: InspectArgs, global: GlobalArgs) -> ExitCode {
             device_filter.as_ref(),
             band_filter,
             args.limit,
-            args.json,
+            target,
         ),
-        InspectView::Wan => render_wan(&latest, &snapshot, &site, args.limit, args.json),
+        InspectView::Wan => render_wan(&latest, &snapshot, &site, args.limit, target),
+        InspectView::All => render_all(&latest, &snapshot, &site, args.limit, args.json),
+        InspectView::Events => unreachable!("handled above"),
     }
 }
 
@@ -527,16 +625,26 @@ fn render_radios(
     device_filter: Option<&DeviceFilter>,
     band_filter: Option<&str>,
     limit: Option<usize>,
-    as_json: bool,
+    target: RenderTarget<'_>,
 ) -> ExitCode {
     let Some(mut rows) = radios(&snapshot.responses) else {
-        if as_json {
-            let mut obj = base_json(latest, snapshot, site, InspectView::Radios, true);
-            obj.insert("total_rows".to_string(), json!(0));
-            obj.insert("rows".to_string(), json!([]));
-            return emit_json(&Value::Object(obj));
+        if target.is_json() {
+            let mut fields = serde_json::Map::new();
+            fields.insert("total_rows".to_string(), json!(0));
+            fields.insert("rows".to_string(), json!([]));
+            return finish_json(
+                target,
+                latest,
+                snapshot,
+                site,
+                InspectView::Radios,
+                true,
+                fields,
+            );
         }
-        print_header(latest, snapshot, site, InspectView::Radios);
+        if target.show_header() {
+            print_header(latest, snapshot, site, InspectView::Radios);
+        }
         println!("surface absent: stat_device was not present in this snapshot");
         return ExitCode::SUCCESS;
     };
@@ -595,7 +703,7 @@ fn render_radios(
         None => &rows,
     };
 
-    if as_json {
+    if target.is_json() {
         let json_rows: Vec<Value> = shown
             .iter()
             .map(|r| {
@@ -639,13 +747,23 @@ fn render_radios(
                 })
             })
             .collect();
-        let mut obj = base_json(latest, snapshot, site, InspectView::Radios, false);
-        obj.insert("total_rows".to_string(), json!(total_rows));
-        obj.insert("rows".to_string(), Value::Array(json_rows));
-        return emit_json(&Value::Object(obj));
+        let mut fields = serde_json::Map::new();
+        fields.insert("total_rows".to_string(), json!(total_rows));
+        fields.insert("rows".to_string(), Value::Array(json_rows));
+        return finish_json(
+            target,
+            latest,
+            snapshot,
+            site,
+            InspectView::Radios,
+            false,
+            fields,
+        );
     }
 
-    print_header(latest, snapshot, site, InspectView::Radios);
+    if target.show_header() {
+        print_header(latest, snapshot, site, InspectView::Radios);
+    }
     if shown.is_empty() {
         println!("0 matching radio(s) (total matching: {total_rows})");
         return ExitCode::SUCCESS;
@@ -733,16 +851,26 @@ fn render_neighbors(
     device_filter: Option<&DeviceFilter>,
     band_filter: Option<&str>,
     limit: Option<usize>,
-    as_json: bool,
+    target: RenderTarget<'_>,
 ) -> ExitCode {
     let Some(raw_neighbors) = neighbors(&snapshot.responses) else {
-        if as_json {
-            let mut obj = base_json(latest, snapshot, site, InspectView::Neighbors, true);
-            obj.insert("total_rows".to_string(), json!(0));
-            obj.insert("rows".to_string(), json!([]));
-            return emit_json(&Value::Object(obj));
+        if target.is_json() {
+            let mut fields = serde_json::Map::new();
+            fields.insert("total_rows".to_string(), json!(0));
+            fields.insert("rows".to_string(), json!([]));
+            return finish_json(
+                target,
+                latest,
+                snapshot,
+                site,
+                InspectView::Neighbors,
+                true,
+                fields,
+            );
         }
-        print_header(latest, snapshot, site, InspectView::Neighbors);
+        if target.show_header() {
+            print_header(latest, snapshot, site, InspectView::Neighbors);
+        }
         println!("surface absent: stat_rogueap was not present in this snapshot");
         return ExitCode::SUCCESS;
     };
@@ -819,7 +947,7 @@ fn render_neighbors(
         None => &rows,
     };
 
-    if as_json {
+    if target.is_json() {
         let json_rows: Vec<Value> = shown
             .iter()
             .map(|r| {
@@ -846,14 +974,24 @@ fn render_neighbors(
                 })
             })
             .collect();
-        let mut obj = base_json(latest, snapshot, site, InspectView::Neighbors, false);
-        obj.insert("total_rows".to_string(), json!(total_rows));
-        obj.insert("rows".to_string(), Value::Array(json_rows));
-        return emit_json(&Value::Object(obj));
+        let mut fields = serde_json::Map::new();
+        fields.insert("total_rows".to_string(), json!(total_rows));
+        fields.insert("rows".to_string(), Value::Array(json_rows));
+        return finish_json(
+            target,
+            latest,
+            snapshot,
+            site,
+            InspectView::Neighbors,
+            false,
+            fields,
+        );
     }
 
     let ambiguous_names = ambiguous_device_names(&ap_names);
-    print_header(latest, snapshot, site, InspectView::Neighbors);
+    if target.show_header() {
+        print_header(latest, snapshot, site, InspectView::Neighbors);
+    }
     if shown.is_empty() {
         println!("0 matching neighbor(s) (total matching: {total_rows})");
         return ExitCode::SUCCESS;
@@ -902,16 +1040,26 @@ fn render_wlans(
     site: &str,
     band_filter: Option<&str>,
     limit: Option<usize>,
-    as_json: bool,
+    target: RenderTarget<'_>,
 ) -> ExitCode {
     let Some(mut rows) = wlans(&snapshot.responses) else {
-        if as_json {
-            let mut obj = base_json(latest, snapshot, site, InspectView::Wlans, true);
-            obj.insert("total_rows".to_string(), json!(0));
-            obj.insert("rows".to_string(), json!([]));
-            return emit_json(&Value::Object(obj));
+        if target.is_json() {
+            let mut fields = serde_json::Map::new();
+            fields.insert("total_rows".to_string(), json!(0));
+            fields.insert("rows".to_string(), json!([]));
+            return finish_json(
+                target,
+                latest,
+                snapshot,
+                site,
+                InspectView::Wlans,
+                true,
+                fields,
+            );
         }
-        print_header(latest, snapshot, site, InspectView::Wlans);
+        if target.show_header() {
+            print_header(latest, snapshot, site, InspectView::Wlans);
+        }
         println!("surface absent: rest_wlanconf was not present in this snapshot");
         return ExitCode::SUCCESS;
     };
@@ -928,7 +1076,7 @@ fn render_wlans(
         None => &rows,
     };
 
-    if as_json {
+    if target.is_json() {
         let json_rows: Vec<Value> = shown
             .iter()
             .map(|w| {
@@ -968,13 +1116,23 @@ fn render_wlans(
                 })
             })
             .collect();
-        let mut obj = base_json(latest, snapshot, site, InspectView::Wlans, false);
-        obj.insert("total_rows".to_string(), json!(total_rows));
-        obj.insert("rows".to_string(), Value::Array(json_rows));
-        return emit_json(&Value::Object(obj));
+        let mut fields = serde_json::Map::new();
+        fields.insert("total_rows".to_string(), json!(total_rows));
+        fields.insert("rows".to_string(), Value::Array(json_rows));
+        return finish_json(
+            target,
+            latest,
+            snapshot,
+            site,
+            InspectView::Wlans,
+            false,
+            fields,
+        );
     }
 
-    print_header(latest, snapshot, site, InspectView::Wlans);
+    if target.show_header() {
+        print_header(latest, snapshot, site, InspectView::Wlans);
+    }
     if shown.is_empty() {
         println!("0 matching WLAN(s) (total matching: {total_rows})");
         return ExitCode::SUCCESS;
@@ -1073,16 +1231,26 @@ fn render_ports(
     site: &str,
     device_filter: Option<&DeviceFilter>,
     limit: Option<usize>,
-    as_json: bool,
+    target: RenderTarget<'_>,
 ) -> ExitCode {
     let Some(devs): Option<Vec<DeviceHealth>> = devices(&snapshot.responses) else {
-        if as_json {
-            let mut obj = base_json(latest, snapshot, site, InspectView::Ports, true);
-            obj.insert("total_rows".to_string(), json!(0));
-            obj.insert("rows".to_string(), json!([]));
-            return emit_json(&Value::Object(obj));
+        if target.is_json() {
+            let mut fields = serde_json::Map::new();
+            fields.insert("total_rows".to_string(), json!(0));
+            fields.insert("rows".to_string(), json!([]));
+            return finish_json(
+                target,
+                latest,
+                snapshot,
+                site,
+                InspectView::Ports,
+                true,
+                fields,
+            );
         }
-        print_header(latest, snapshot, site, InspectView::Ports);
+        if target.show_header() {
+            print_header(latest, snapshot, site, InspectView::Ports);
+        }
         println!("surface absent: stat_device was not present in this snapshot");
         return ExitCode::SUCCESS;
     };
@@ -1134,7 +1302,7 @@ fn render_ports(
         })
     };
 
-    if as_json {
+    if target.is_json() {
         let json_rows: Vec<Value> = shown
             .iter()
             .map(|r| {
@@ -1166,10 +1334,10 @@ fn render_ports(
                 })
             })
             .collect();
-        let mut obj = base_json(latest, snapshot, site, InspectView::Ports, false);
-        obj.insert("total_rows".to_string(), json!(total_rows));
-        obj.insert("rows".to_string(), Value::Array(json_rows));
-        obj.insert(
+        let mut fields = serde_json::Map::new();
+        fields.insert("total_rows".to_string(), json!(total_rows));
+        fields.insert("rows".to_string(), Value::Array(json_rows));
+        fields.insert(
             "devices_without_port_table".to_string(),
             json!(
                 without_table
@@ -1178,12 +1346,22 @@ fn render_ports(
                     .collect::<Vec<_>>()
             ),
         );
-        return emit_json(&Value::Object(obj));
+        return finish_json(
+            target,
+            latest,
+            snapshot,
+            site,
+            InspectView::Ports,
+            false,
+            fields,
+        );
     }
 
     let ap_names = device_display_names(&snapshot.responses);
     let ambiguous_names = ambiguous_device_names(&ap_names);
-    print_header(latest, snapshot, site, InspectView::Ports);
+    if target.show_header() {
+        print_header(latest, snapshot, site, InspectView::Ports);
+    }
     if !without_table.is_empty() {
         let labels: Vec<String> = without_table
             .iter()
@@ -1271,16 +1449,26 @@ fn render_clients(
     device_filter: Option<&DeviceFilter>,
     band_filter: Option<&str>,
     limit: Option<usize>,
-    as_json: bool,
+    target: RenderTarget<'_>,
 ) -> ExitCode {
     let Some(raw_clients) = clients(&snapshot.responses) else {
-        if as_json {
-            let mut obj = base_json(latest, snapshot, site, InspectView::Clients, true);
-            obj.insert("total_rows".to_string(), json!(0));
-            obj.insert("rows".to_string(), json!([]));
-            return emit_json(&Value::Object(obj));
+        if target.is_json() {
+            let mut fields = serde_json::Map::new();
+            fields.insert("total_rows".to_string(), json!(0));
+            fields.insert("rows".to_string(), json!([]));
+            return finish_json(
+                target,
+                latest,
+                snapshot,
+                site,
+                InspectView::Clients,
+                true,
+                fields,
+            );
         }
-        print_header(latest, snapshot, site, InspectView::Clients);
+        if target.show_header() {
+            print_header(latest, snapshot, site, InspectView::Clients);
+        }
         println!("surface absent: stat_sta was not present in this snapshot");
         return ExitCode::SUCCESS;
     };
@@ -1356,7 +1544,7 @@ fn render_clients(
         None => &rows,
     };
 
-    if as_json {
+    if target.is_json() {
         let json_rows: Vec<Value> = shown
             .iter()
             .map(|r| {
@@ -1398,14 +1586,24 @@ fn render_clients(
                 })
             })
             .collect();
-        let mut obj = base_json(latest, snapshot, site, InspectView::Clients, false);
-        obj.insert("total_rows".to_string(), json!(total_rows));
-        obj.insert("rows".to_string(), Value::Array(json_rows));
-        return emit_json(&Value::Object(obj));
+        let mut fields = serde_json::Map::new();
+        fields.insert("total_rows".to_string(), json!(total_rows));
+        fields.insert("rows".to_string(), Value::Array(json_rows));
+        return finish_json(
+            target,
+            latest,
+            snapshot,
+            site,
+            InspectView::Clients,
+            false,
+            fields,
+        );
     }
 
     let ambiguous_names = ambiguous_device_names(&ap_names);
-    print_header(latest, snapshot, site, InspectView::Clients);
+    if target.show_header() {
+        print_header(latest, snapshot, site, InspectView::Clients);
+    }
     if shown.is_empty() {
         println!("0 matching client(s) (total matching: {total_rows})");
         return ExitCode::SUCCESS;
@@ -1467,16 +1665,26 @@ fn render_wan(
     snapshot: &Snapshot,
     site: &str,
     limit: Option<usize>,
-    as_json: bool,
+    target: RenderTarget<'_>,
 ) -> ExitCode {
     let Some(summary): Option<HealthSummary> = health(&snapshot.responses) else {
-        if as_json {
-            let mut obj = base_json(latest, snapshot, site, InspectView::Wan, true);
-            obj.insert("total_rows".to_string(), json!(0));
-            obj.insert("health".to_string(), Value::Null);
-            return emit_json(&Value::Object(obj));
+        if target.is_json() {
+            let mut fields = serde_json::Map::new();
+            fields.insert("total_rows".to_string(), json!(0));
+            fields.insert("health".to_string(), Value::Null);
+            return finish_json(
+                target,
+                latest,
+                snapshot,
+                site,
+                InspectView::Wan,
+                true,
+                fields,
+            );
         }
-        print_header(latest, snapshot, site, InspectView::Wan);
+        if target.show_header() {
+            print_header(latest, snapshot, site, InspectView::Wan);
+        }
         println!("surface absent: stat_health was not present in this snapshot");
         return ExitCode::SUCCESS;
     };
@@ -1487,7 +1695,7 @@ fn render_wan(
         None => &summary.wan_monitors[..],
     };
 
-    if as_json {
+    if target.is_json() {
         let monitors_json: Vec<Value> = shown_monitors
             .iter()
             .map(|m| {
@@ -1531,13 +1739,23 @@ fn render_wan(
                 "num_pending": summary.lan_num_pending,
             },
         });
-        let mut obj = base_json(latest, snapshot, site, InspectView::Wan, false);
-        obj.insert("total_rows".to_string(), json!(total_monitors));
-        obj.insert("health".to_string(), health_obj);
-        return emit_json(&Value::Object(obj));
+        let mut fields = serde_json::Map::new();
+        fields.insert("total_rows".to_string(), json!(total_monitors));
+        fields.insert("health".to_string(), health_obj);
+        return finish_json(
+            target,
+            latest,
+            snapshot,
+            site,
+            InspectView::Wan,
+            false,
+            fields,
+        );
     }
 
-    print_header(latest, snapshot, site, InspectView::Wan);
+    if target.show_header() {
+        print_header(latest, snapshot, site, InspectView::Wan);
+    }
     println!(
         "wan:  status={}  disconnected={}  availability={}%  latency={}ms  period={}s",
         san_opt(summary.wan_status.as_deref()),
@@ -1591,6 +1809,481 @@ fn render_wan(
                 total_monitors
             );
         }
+    }
+    ExitCode::SUCCESS
+}
+
+// ---------------------------------------------------------------------------
+// View 7: all (single-decompression bundle of all six snapshot views)
+// ---------------------------------------------------------------------------
+
+fn render_all(
+    latest: &SnapshotRef,
+    snapshot: &Snapshot,
+    site: &str,
+    limit: Option<usize>,
+    as_json: bool,
+) -> ExitCode {
+    if as_json {
+        let mut radios_sec = serde_json::Map::new();
+        let mut neighbors_sec = serde_json::Map::new();
+        let mut wlans_sec = serde_json::Map::new();
+        let mut ports_sec = serde_json::Map::new();
+        let mut clients_sec = serde_json::Map::new();
+        let mut wan_sec = serde_json::Map::new();
+
+        render_radios(
+            latest,
+            snapshot,
+            site,
+            None,
+            None,
+            limit,
+            RenderTarget::JsonCollect(&mut radios_sec),
+        );
+        render_neighbors(
+            latest,
+            snapshot,
+            site,
+            None,
+            None,
+            limit,
+            RenderTarget::JsonCollect(&mut neighbors_sec),
+        );
+        render_wlans(
+            latest,
+            snapshot,
+            site,
+            None,
+            limit,
+            RenderTarget::JsonCollect(&mut wlans_sec),
+        );
+        render_ports(
+            latest,
+            snapshot,
+            site,
+            None,
+            limit,
+            RenderTarget::JsonCollect(&mut ports_sec),
+        );
+        render_clients(
+            latest,
+            snapshot,
+            site,
+            None,
+            None,
+            limit,
+            RenderTarget::JsonCollect(&mut clients_sec),
+        );
+        render_wan(
+            latest,
+            snapshot,
+            site,
+            limit,
+            RenderTarget::JsonCollect(&mut wan_sec),
+        );
+
+        let mut obj = serde_json::Map::new();
+        obj.insert("schema".to_string(), json!(1));
+        obj.insert("snapshot_stamp".to_string(), json!(latest.stamp));
+        obj.insert("integrity_hash".to_string(), json!(latest.integrity_hash));
+        obj.insert(
+            "collected_at_ms".to_string(),
+            json!(snapshot.collected_at_ms),
+        );
+        obj.insert("site".to_string(), json!(site));
+        obj.insert("view".to_string(), json!(InspectView::All.as_str()));
+        obj.insert("radios".to_string(), Value::Object(radios_sec));
+        obj.insert("neighbors".to_string(), Value::Object(neighbors_sec));
+        obj.insert("wlans".to_string(), Value::Object(wlans_sec));
+        obj.insert("ports".to_string(), Value::Object(ports_sec));
+        obj.insert("clients".to_string(), Value::Object(clients_sec));
+        obj.insert("wan".to_string(), Value::Object(wan_sec));
+        return emit_json(&Value::Object(obj));
+    }
+
+    print_header(latest, snapshot, site, InspectView::All);
+    let body = || RenderTarget::Human { show_header: false };
+    println!("\n=== radios ===");
+    render_radios(latest, snapshot, site, None, None, limit, body());
+    println!("\n=== neighbors ===");
+    render_neighbors(latest, snapshot, site, None, None, limit, body());
+    println!("\n=== wlans ===");
+    render_wlans(latest, snapshot, site, None, limit, body());
+    println!("\n=== ports ===");
+    render_ports(latest, snapshot, site, None, limit, body());
+    println!("\n=== clients ===");
+    render_clients(latest, snapshot, site, None, None, limit, body());
+    println!("\n=== wan ===");
+    render_wan(latest, snapshot, site, limit, body());
+    ExitCode::SUCCESS
+}
+
+// ---------------------------------------------------------------------------
+// View 8: events (offline reader across archive/*.jsonl.zst + all.jsonl)
+// ---------------------------------------------------------------------------
+
+fn non_empty_str<'a>(obj: &'a serde_json::Map<String, Value>, key: &str) -> Option<&'a str> {
+    obj.get(key)
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+}
+
+fn param_display(val: &Value) -> Option<String> {
+    match val {
+        Value::Object(map) => non_empty_str(map, "name")
+            .or_else(|| non_empty_str(map, "hostname"))
+            .or_else(|| non_empty_str(map, "id"))
+            .map(str::to_string)
+            .or_else(|| match map.get("value") {
+                Some(Value::String(s)) if !s.trim().is_empty() => Some(s.trim().to_string()),
+                Some(Value::Number(n)) => Some(n.to_string()),
+                Some(Value::Bool(b)) => Some(b.to_string()),
+                _ => None,
+            }),
+        Value::String(s) if !s.trim().is_empty() => Some(s.trim().to_string()),
+        Value::Number(n) => Some(n.to_string()),
+        Value::Bool(b) => Some(b.to_string()),
+        _ => None,
+    }
+}
+
+/// Render a UniFi `message_raw` template by substituting `{TOKEN}` placeholders
+/// from `parameters` without recursively re-scanning substituted text.
+fn render_event_message(template: &str, params: Option<&serde_json::Map<String, Value>>) -> String {
+    let Some(params) = params else {
+        return template.to_string();
+    };
+    let mut out = String::with_capacity(template.len());
+    let mut rest = template;
+    while let Some(open) = rest.find('{') {
+        out.push_str(&rest[..open]);
+        let after_open = &rest[open + 1..];
+        if let Some(close) = after_open.find('}') {
+            let token = &after_open[..close];
+            let valid_token = !token.is_empty()
+                && token
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'_');
+            if valid_token
+                && let Some(val) = params.get(token)
+                && let Some(rendered) = param_display(val)
+            {
+                out.push_str(&rendered);
+                rest = &after_open[close + 1..];
+                continue;
+            }
+        }
+        out.push('{');
+        rest = after_open;
+    }
+    out.push_str(rest);
+    out
+}
+
+fn param_entity(
+    params: Option<&serde_json::Map<String, Value>>,
+    key: &str,
+) -> (Option<String>, Option<String>) {
+    let Some(map) = params.and_then(|p| p.get(key)).and_then(Value::as_object) else {
+        return (None, None);
+    };
+    let name = non_empty_str(map, "name")
+        .or_else(|| non_empty_str(map, "hostname"))
+        .map(str::to_string);
+    let mac = non_empty_str(map, "id")
+        .and_then(|id| Mac::parse(id).ok())
+        .map(|m| m.as_str().to_string());
+    (name, mac)
+}
+
+struct EventRow {
+    id: String,
+    ts_ms: u64,
+    ts_utc: String,
+    key: Option<String>,
+    event: Option<String>,
+    category: Option<String>,
+    subcategory: Option<String>,
+    severity: Option<String>,
+    target: Option<String>,
+    title: Option<String>,
+    message: Option<String>,
+    device: Option<String>,
+    device_mac: Option<String>,
+    device_from: Option<String>,
+    device_to: Option<String>,
+    client: Option<String>,
+    client_mac: Option<String>,
+    wlan: Option<String>,
+}
+
+fn project_event_row(ev: &InspectedEvent) -> EventRow {
+    let obj = ev.record.as_object();
+    let params = obj
+        .and_then(|m| m.get("parameters"))
+        .and_then(Value::as_object);
+    let key = obj
+        .and_then(|m| non_empty_str(m, "key"))
+        .map(str::to_string);
+    let event = obj
+        .and_then(|m| non_empty_str(m, "event"))
+        .map(str::to_string);
+    let category = obj
+        .and_then(|m| non_empty_str(m, "category"))
+        .map(str::to_string);
+    let subcategory = obj
+        .and_then(|m| non_empty_str(m, "subcategory"))
+        .map(str::to_string);
+    let severity = obj
+        .and_then(|m| non_empty_str(m, "severity"))
+        .map(str::to_string);
+    let target = obj
+        .and_then(|m| non_empty_str(m, "target"))
+        .map(str::to_string);
+    let title = obj
+        .and_then(|m| non_empty_str(m, "title_raw").or_else(|| non_empty_str(m, "title")))
+        .map(str::to_string);
+    let message = obj
+        .and_then(|m| non_empty_str(m, "message_raw"))
+        .map(|raw| render_event_message(raw, params))
+        .or_else(|| {
+            obj.and_then(|m| non_empty_str(m, "message"))
+                .map(str::to_string)
+        });
+
+    let (dev_name, dev_mac) = {
+        let (n, m) = param_entity(params, "DEVICE");
+        if n.is_some() || m.is_some() {
+            (n, m)
+        } else {
+            param_entity(params, "DEVICE_WITH_PORT")
+        }
+    };
+    let (from_name, from_mac) = param_entity(params, "DEVICE_FROM");
+    let (to_name, to_mac) = param_entity(params, "DEVICE_TO");
+    let (client_name, client_mac) = param_entity(params, "CLIENT");
+    let wlan = params.and_then(|p| p.get("WLAN")).and_then(param_display);
+
+    EventRow {
+        id: ev.id.clone(),
+        ts_ms: ev.ts_ms,
+        ts_utc: fmt_utc_ms(ev.ts_ms),
+        key,
+        event,
+        category,
+        subcategory,
+        severity,
+        target,
+        title,
+        message,
+        device: dev_name,
+        device_mac: dev_mac,
+        device_from: from_name.or(from_mac),
+        device_to: to_name.or(to_mac),
+        client: client_name,
+        client_mac,
+        wlan,
+    }
+}
+
+fn render_events(
+    data_dir: &std::path::Path,
+    site: &str,
+    since_spec: Option<&str>,
+    since_ms: Option<u64>,
+    after_ms: Option<u64>,
+    limit: Option<usize>,
+    as_json: bool,
+) -> ExitCode {
+    let site_dir = data_dir.join("sites").join(site);
+    let _lock = match SiteLock::acquire_shared_if_exists(&site_dir) {
+        Ok(lock) => lock,
+        Err(e) => {
+            diag!("uniscope: acquiring shared site lock: {e}");
+            return ExitCode::from(2);
+        }
+    };
+
+    let events_dir = site_dir.join("events");
+    let last_polled_ms = EventStore::read_cursor_stamp(data_dir, site);
+
+    if !has_all_feed_on_disk(&events_dir) {
+        if as_json {
+            let payload = json!({
+                "schema": 1,
+                "site": site,
+                "view": InspectView::Events.as_str(),
+                "surface_absent": true,
+                "since": since_spec,
+                "after_ms": after_ms,
+                "anchor_ms": Value::Null,
+                "window_start_ms": Value::Null,
+                "last_polled_ms": last_polled_ms,
+                "archives_read": 0,
+                "anomalies": 0,
+                "gaps": [],
+                "oldest_ts_ms": Value::Null,
+                "newest_ts_ms": Value::Null,
+                "total_rows": 0,
+                "rows": [],
+            });
+            return emit_json(&payload);
+        }
+        println!(
+            "events  ·  site {}  ·  last polled {}  ·  view: events",
+            san(site),
+            last_polled_ms.map_or_else(|| "absent".to_string(), fmt_utc_ms)
+        );
+        println!(
+            "surface absent: no stored event log under events/ — run `collect --events` first"
+        );
+        return ExitCode::SUCCESS;
+    }
+
+    let (lower_bound, anchor_ms, window_start_ms) = if let Some(cut) = after_ms {
+        (Some(EventLowerBound::Exclusive(cut)), None, None)
+    } else if let Some(dur_ms) = since_ms {
+        let summary = match summarize_all_feed(&events_dir) {
+            Ok(s) => s,
+            Err(e) => {
+                diag!("uniscope: reading event log: {e}");
+                return ExitCode::from(2);
+            }
+        };
+        let newest_event_ms = summary.and_then(|s| s.newest_event_ms);
+        let anchor = match (newest_event_ms, last_polled_ms) {
+            (Some(a), Some(b)) => Some(a.max(b)),
+            (Some(a), None) | (None, Some(a)) => Some(a),
+            (None, None) => None,
+        };
+        let start = anchor.map(|a| a.saturating_sub(dur_ms));
+        (start.map(EventLowerBound::Inclusive), anchor, start)
+    } else {
+        (None, None, None)
+    };
+
+    let feed = match read_all_feed_since(&events_dir, lower_bound) {
+        Ok(f) => f,
+        Err(e) => {
+            diag!("uniscope: reading event log: {e}");
+            return ExitCode::from(2);
+        }
+    };
+
+    let mut rows: Vec<EventRow> = feed.events.iter().map(project_event_row).collect();
+    // Newest first so `--limit N` always returns the most recent events.
+    rows.sort_by(|a, b| b.ts_ms.cmp(&a.ts_ms).then_with(|| b.id.cmp(&a.id)));
+
+    let total_rows = rows.len();
+    let shown: &[EventRow] = match limit {
+        Some(n) => &rows[..rows.len().min(n)],
+        None => &rows,
+    };
+
+    if as_json {
+        let gaps_json: Vec<Value> = feed
+            .gaps
+            .iter()
+            .map(|g| {
+                json!({
+                    "from_ms": g.from_ms,
+                    "to_ms": g.to_ms,
+                    "detected_at_ms": g.detected_at_ms,
+                })
+            })
+            .collect();
+        let rows_json: Vec<Value> = shown
+            .iter()
+            .map(|r| {
+                json!({
+                    "id": r.id,
+                    "ts_ms": r.ts_ms,
+                    "ts_utc": r.ts_utc,
+                    "key": r.key,
+                    "event": r.event,
+                    "category": r.category,
+                    "subcategory": r.subcategory,
+                    "severity": r.severity,
+                    "target": r.target,
+                    "title": r.title,
+                    "message": r.message,
+                    "device": r.device,
+                    "device_mac": r.device_mac,
+                    "device_from": r.device_from,
+                    "device_to": r.device_to,
+                    "client": r.client,
+                    "client_mac": r.client_mac,
+                    "wlan": r.wlan,
+                })
+            })
+            .collect();
+        let payload = json!({
+            "schema": 1,
+            "site": site,
+            "view": InspectView::Events.as_str(),
+            "surface_absent": false,
+            "since": since_spec,
+            "after_ms": after_ms,
+            "anchor_ms": anchor_ms,
+            "window_start_ms": window_start_ms,
+            "last_polled_ms": last_polled_ms,
+            "archives_read": feed.archives_read,
+            "anomalies": feed.anomalies,
+            "gaps": gaps_json,
+            "oldest_ts_ms": feed.oldest_ts_ms,
+            "newest_ts_ms": feed.newest_ts_ms,
+            "total_rows": total_rows,
+            "rows": rows_json,
+        });
+        return emit_json(&payload);
+    }
+
+    let anom_clause = if feed.anomalies > 0 {
+        format!(", {} anomaly(s)", feed.anomalies)
+    } else {
+        String::new()
+    };
+    println!(
+        "events  ·  site {}  ·  last polled {}  ·  {} event(s), {} gap(s){}",
+        san(site),
+        last_polled_ms.map_or_else(|| "absent".to_string(), fmt_utc_ms),
+        total_rows,
+        feed.gaps.len(),
+        anom_clause,
+    );
+    for gap in &feed.gaps {
+        let to_desc = gap.to_ms.map_or_else(|| "open".to_string(), fmt_utc_ms);
+        let det_desc = gap
+            .detected_at_ms
+            .map_or_else(|| "unknown".to_string(), fmt_utc_ms);
+        println!(
+            "  gap: {} .. {} (detected {})",
+            fmt_utc_ms(gap.from_ms),
+            to_desc,
+            det_desc
+        );
+    }
+    if shown.is_empty() {
+        println!("0 matching event(s) (total matching: {total_rows})");
+        return ExitCode::SUCCESS;
+    }
+    let table_rows: Vec<Vec<String>> = shown
+        .iter()
+        .map(|r| {
+            let kind = r.key.as_deref().or(r.event.as_deref());
+            vec![
+                r.ts_utc.clone(),
+                san_opt(r.severity.as_deref()),
+                san_opt(kind),
+                san_opt(r.message.as_deref().or(r.title.as_deref())),
+            ]
+        })
+        .collect();
+    print_table("", &["TIME_UTC", "SEV", "KEY", "MESSAGE"], &table_rows);
+    if shown.len() < total_rows {
+        println!("showing {} of {} event(s)", shown.len(), total_rows);
     }
     ExitCode::SUCCESS
 }
