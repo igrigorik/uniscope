@@ -1,8 +1,77 @@
-# Operations: collecting, scheduling, and checking on the tool
+# Operations: collecting, scheduling, and maintaining the store
 
-How the log gets built and how to tell when it has stopped. What the other commands print is in [`commands.md`](commands.md); the ruleset file is in [`config.md`](config.md).
+How to connect `uniscope` to a controller, schedule collection, check collector health, and maintain the local store. Command output formats live in [`commands.md`](commands.md); ruleset and config file options live in [`config.md`](config.md).
 
-## `doctor`: is the tool itself healthy?
+## Credentials and controller setup
+
+```sh
+read -rs UNIFI_API_KEY && export UNIFI_API_KEY
+uniscope config init --controller https://192.168.1.1
+uniscope doctor --controller
+```
+
+- **Where the key is read:** `UNIFI_API_KEY`, or on macOS the Keychain entry `unifly` with account `<profile>/api-key` (default profile `default`). Keys are never stored in `config.toml`.
+- **Where to create it:** Locally on the console under *Settings → Control Plane → Integrations*. Cloud Site Manager keys from `unifi.ui.com` target `api.ui.com` and are rejected by local consoles.
+- **Required role:** Use a local account with **Network management** access — ideally a dedicated local-only account with no Protect, Access, or OS admin rights — and protect the key according to that account's privileges. `View Only` accounts cannot open the Integrations UI to mint keys, and `View Only`-scoped keys can be rejected with `HTTP 401` on the classic API even when official Integration endpoints accept them.
+- **Why not the official Integration API?** Ubiquiti's official Integration API omits most of the telemetry `uniscope` measures — client signal/noise/PHY rates/retries, per-radio channel utilization, neighbor scans, WAN latency/loss, optimizer settings, and the system/admin event logs — so `collect` reads the controller's classic and v2 read surfaces instead.
+- **TLS and controller defaults:** `https://` and certificate verification are required unless `--allow-insecure-http` or `--tls-insecure` is passed. Because most consoles ship a self-signed certificate, either trust the console's certificate in your OS trust store or opt in to `--tls-insecure` (knowing an active network attacker could intercept the key). Controller URL, platform (`unifi-os` default; `classic` for self-hosted controllers), timeout, profile, TLS mode, and default site can be saved under `[controller]` in `config.toml`; `[controller].tls_insecure = true` applies only when using `[controller].url`.
+
+## `collect`: recording state and events
+
+```sh
+uniscope collect --snapshot --events
+```
+
+| Flag | Records |
+|---|---|
+| `--snapshot` | Current controller state: devices, radios, clients, WLANs, networks, neighbors, WAN health, optimizer settings, and hourly report buckets |
+| `--events` | Incremental system-log events since the last cursor, plus the admin and device detail feeds `diff` uses for attribution |
+| `--backfill` | Only those admin and device detail feeds (`--events` already includes them) |
+| `--client-events <MAC>` | One client's connection and roaming history on demand |
+
+Every other command runs offline against the local data directory (`--data-dir`, else `$XDG_DATA_HOME/uniscope`, `~/.local/share/uniscope` on Linux and macOS, or `%LOCALAPPDATA%\uniscope` on Windows).
+
+### Recording guarantees
+
+- **Partial failures are explicit:** If an endpoint fails, the snapshot still writes and records that endpoint's failure rather than skipping it or inventing defaults.
+- **Event gaps are explicit:** If the controller's ring buffer rolls past the last sync cursor, `collect` writes a `Gap` marker into the event log so an unobserved interval is never treated as quiet.
+- **Run tracking:** Once a run learns its site (from the controller, `--site` matching an existing log, or a single logged site on disk), its outcome is appended to `collector_runs.jsonl` for `doctor` to audit. Runs rejected for bad CLI flags or invalid config are not recorded.
+
+### Why schedule `collect` instead of polling on demand
+
+A one-shot `collect --snapshot --events` captures current settings and whatever recent events remain in the controller's buffer, but scheduled collection is required for four things the controller does not retain:
+
+- **Overwritten config & silent drift:** Firmware updates, nightly optimizers (`radio_ai`), and unlogged edits overwrite settings in place; consecutive snapshots let `diff` and `history` bracket what changed (except round-trips that revert entirely between two snapshots).
+- **Ephemeral RF, client, and port readings:** Per-radio non-self airtime and retries, client PHY rates and retry shares, VAP anomalies, port link drops and error counters, CPU, and WAN probe latency are overwritten continuously — and when controller hourly reports return `0` rows (Network `11.x`), sustained rules rely on collected snapshots.
+- **Bounded event buffers:** Syncing `--events` every 15 minutes preserves history in local monthly `.jsonl.zst` archives before events age off the controller.
+- **Pre-committed grading:** `predict` and `grade` need baseline dispersion before a change and post-change samples across a meaningful window (typically 24h for RF edits).
+
+## Scheduling
+
+`uniscope` has no daemon. Schedule `collect` with `cron`, `launchd`, a `systemd` timer, or Task Scheduler:
+
+```cron
+0 * * * *     /usr/local/bin/uniscope collect --snapshot
+*/15 * * * *  /usr/local/bin/uniscope collect --events
+```
+
+- **Environment in detached jobs:** Scheduled jobs do not inherit your shell's `PATH` or `UNIFI_API_KEY`, and macOS Keychain may be locked when detached. Use the absolute binary path (`command -v uniscope`) and source `UNIFI_API_KEY` from a `0600` environment file or wrapper script rather than inline crontab args.
+- **Sampling resolution:** Snapshot cadence sets the shortest drift window you can see; `check` reports the longest gap between snapshots so blind spots stay visible.
+
+### macOS Local Network permission
+
+On macOS 15+, background schedulers (`cron` and `launchd` user agents) require *System Settings → Privacy & Security → Local Network* permission to reach LAN controllers, otherwise connections fail with `No route to host` even when interactive Terminal runs succeed (see Apple [TN3179](https://developer.apple.com/documentation/technotes/tn3179-understanding-local-network-privacy)).
+
+- **Release & Homebrew binaries** are ad hoc signed with the fixed identifier `io.github.igrigorik.uniscope` so the permission persists across upgrades; run `uniscope doctor` after upgrading to confirm scheduled runs stayed healthy.
+- **Local `cargo` builds** get a fresh linker identifier per build and may exit before macOS displays a prompt. Re-sign local builds with the fixed identifier and enable the toggle once in System Settings:
+
+```sh
+codesign --force --sign - --identifier io.github.igrigorik.uniscope "$(command -v uniscope)"
+```
+
+## `doctor`: checking tool and collector health
+
+Run `doctor` after setting up a schedule, after upgrading, and before trusting an analysis — if background collection has been failing, the log is older than it looks.
 
 ```console
 $ uniscope doctor
@@ -15,127 +84,60 @@ uniscope doctor (v1.0.0)
 
 | Check | What it reports |
 |---|---|
-| `config` | Whether the ruleset loads, and the fingerprint of the one in force. `(embedded default)` means no overlay file was found |
-| `credentials` | Whether an API key is available, and from where. The key is never printed |
-| `log` | For one site: its snapshot count and newest snapshot, anomalies found in the store, and how far the event log reaches. With several sites and no `--site`, it warns and lists their names instead |
-| `collector` | For the same site: whether recent `collect` runs succeeded. If they have been failing it says since when, for which mode, and the last error. Under `--json`, `details.modes` reports each recorded mode (`snapshot`, `events`, etc.) independently even when healthy. With several sites and no `--site` this check is left out, so name the site |
-| `controller` | Only when `--controller` (with an explicit URL, or bare `--controller` to use `[controller].url` from `config.toml`) or `UNIFI_CONTROLLER` is given: whether it answers and the key can list sites |
+| `config` | Whether `config.toml` loads, and the active ruleset fingerprint (`(embedded default)` when no overlay exists) |
+| `credentials` | Whether an API key is resolvable and from which source (the key itself is never printed) |
+| `log` | Snapshot count, newest timestamp, store anomalies, schema/scrub migration status, and event-stream span (pass `--site` on multi-site stores) |
+| `collector` | Whether recent `collect` runs succeeded per mode (`snapshot`, `events`), or when failures started and why |
+| `controller` | Live reachability and site-discovery check — runs **only** when `--controller` or `UNIFI_CONTROLLER` is passed |
 
-Each line is `[OK]`, `[WARN]` or `[FAIL]`. `doctor` exits `0` when nothing failed and `1` otherwise. It reads the local log, and contacts nothing unless `--controller` or `UNIFI_CONTROLLER` is given (even when `[controller].url` is set in `config.toml`).
+`doctor` exits `0` when no check is `[FAIL]` and `1` otherwise. Bare `uniscope doctor` is strictly offline even when `[controller].url` is configured.
 
-A scheduled job fails where nobody is looking. Run `doctor` after setting up a schedule, after every upgrade, and before trusting an analysis: if collection has been failing, the log is older than it looks.
+## Store lifecycle: on-disk privacy, `migrate`, and `prune`
 
-## `collect`: the one command that reads the controller
+Each site under the data directory has its own subdirectory (`0700` dirs / `0600` files on Unix; unencrypted) holding `.json.zst` snapshots, active and archived event logs, `ledger.jsonl`, `collector_runs.jsonl`, and `store.json`.
 
-```sh
-uniscope collect --controller https://192.168.1.1 --snapshot --events
-```
-
-| Flag | Records |
-|---|---|
-| `--snapshot` | The controller's current state: devices, clients, WLAN configuration, neighbors, health, the hourly reports |
-| `--events` | The event log since the last sync, and the detailed admin and device records that `diff` uses to decide whether a change was logged |
-| `--backfill` | Only those detailed records. `--events` already includes them |
-| `--client-events <MAC>` | One client's connection and roaming log, on demand |
-
-`collect` needs a UniFi API key, read from `UNIFI_API_KEY` or on macOS from the Keychain entry `unifly` with account `<profile>/api-key` (default profile `default`). On UniFi OS, API keys inherit their creator's role and `View Only` accounts cannot open the Integrations UI to mint keys, so protect the key according to the role of the account that minted it. Controller URL, platform, timeout, profile, TLS mode and default site can be saved once under `[controller]` in `config.toml` (`uniscope config init --controller https://192.168.1.1`); CLI flags and `UNIFI_CONTROLLER` override them, and `[controller].tls_insecure = true` applies only when using `[controller].url`.
-
-`https://` is required unless `--allow-insecure-http` is given. Certificates are verified unless `--tls-insecure` is given (or `[controller].tls_insecure = true` is set for `[controller].url`); most consoles ship a self-signed certificate, so that setting is common, and it means anyone who can intercept the connection can read the key. `--platform classic` supports the self-hosted controller path layout (fixture-tested; primary target is UniFi OS `10.1+`).
-
-Every other command works offline, from the data directory. `--data-dir` names it. Otherwise it is `$XDG_DATA_HOME/uniscope` when that variable is set, else `~/.local/share/uniscope` on Linux and macOS, and on Windows `%LOCALAPPDATA%\uniscope` (or `%USERPROFILE%\.local\share\uniscope` when `LOCALAPPDATA` is not set).
-
-What `collect` guarantees about the record:
-
-- An endpoint that fails or does not answer is recorded as failed in the snapshot. It is not skipped, and not filled in.
-- If the controller has already discarded events older than the point the last sync reached, `collect` writes a gap marker into the event log. A window that contains a gap is never reported as quiet.
-- A run that learns its site from the controller is appended to that site's run record, which `doctor` reads, whether it then succeeds or fails. A run that fails before that (no API key, no connection) is recorded only when the site can be told without the controller: `--site` names one that already has a log, or exactly one site has a log. A run refused for a bad flag or a ruleset that does not parse is not recorded. So a clean record shows that the recorded runs succeeded, not that every scheduled run got that far.
-
-### What ongoing `collect` unlocks that controller backfill cannot
-
-Running `collect --snapshot --events` once on Day 0 captures **current topology and configuration predicates** plus whatever transitions still sit inside the controller's rolling event buffer. Ongoing scheduled collection is required for four things the controller never retains or backfills:
-
-- **In-place overwritten configuration & silent drift:** The controller stores only current settings — firmware upgrades, nightly channel optimizers (`radio_ai`), and unlogged changes overwrite state in place with no before/after diff (though a round-trip *entirely between* two snapshots remains invisible to snapshot diff as well). Consecutive snapshots (`2+` as an earliest floor for `diff`, `history`, `port_speed_renegotiated`, `port_errors_or_flaps_climbing`, `device_reboot_observed`, and multi-AP `client_alternate_ap_observed`) catch inter-snapshot transitions.
-- **Overwritten live RF, client, and port readings:** Undocumented-window per-radio `airtime_not_self` and retry averages, per-client retry shares, and instantaneous client PHY rates, VAP anomaly counters, device CPU, and WAN echo latency are overwritten continuously — and on UniFi Network 11.x where the controller's hourly aggregate tables return `0` rows, sustained longitudinal rules (requiring at least `6` usable subject observations for radio airtime/retries and VAP anomalies, `8` for client retries and low-PHY-rate concentration, and `12` for self-relative CPU) rely on collected snapshots.
-- **Rolling event retention & gap proof:** The controller's event log is a bounded ring buffer; streaming `--events` every 15 minutes preserves history in local monthly `.jsonl.zst` archives and records explicit `Gap` markers if collection ever pauses past the controller's buffer.
-- **Independent longitudinal grading:** `predict` and `grade` require post-commitment observations up to `--by` (`min_samples` met) — plus pre-change dispersion and snapshot-diff claim verification when testing a controller setting edit (ideally over `24+` hourly snapshots so diurnal swings do not masquerade as an effect).
-
-## Scheduling
-
-There is no daemon and no built-in scheduler. Point `cron`, `launchd`, a `systemd` timer or Task Scheduler at `collect`:
-
-```cron
-# Hourly state snapshots, and an event sync every 15 minutes
-0 * * * *     /usr/local/bin/uniscope collect --controller https://192.168.1.1 --snapshot
-*/15 * * * *  /usr/local/bin/uniscope collect --controller https://192.168.1.1 --events
-```
-
-A scheduled job does not inherit an interactive shell's `PATH` or `UNIFI_API_KEY`, and the macOS Keychain may be locked for a detached job. Use the absolute path from `command -v uniscope`, and pass the key through a protected wrapper or environment file, not inline in the crontab.
-
-How often to collect is a choice about resolution. A setting that changes and changes back between two snapshots leaves no trace in them, and `check` prints the longest interval between snapshots for that reason.
-
-## macOS: a scheduled job needs the Local Network permission
-
-Since macOS 15 a program must be allowed under *System Settings → Privacy & Security → Local Network* before it can reach a device on your LAN. Apple's [TN3179](https://developer.apple.com/documentation/technotes/tn3179-understanding-local-network-privacy) lists what is allowed without asking: command-line tools run from Terminal or over SSH, `launchd` daemons, and anything running as root. It says `launchd` agents are not exempt. Measured on macOS: a job started by `cron` is not exempt either — a command that worked from a terminal failed under `cron` with `No route to host`.
-
-The same note says the permission tracks a program by its code signature, and that signing with an Apple-issued identity is what makes that tracking reliable. Release binaries do not have one: they are ad hoc signed with one fixed identifier, `io.github.igrigorik.uniscope`. Measured on macOS, the permission follows that identifier: rebuilt binaries signed with an already-allowed identifier kept working, both when the file was replaced in place and when the scheduled path was a symlink repointed elsewhere (as a Homebrew upgrade does), whereas a build signed with a different identifier was refused. This behaviour is empirical rather than guaranteed by Apple.
-
-- The fixed identifier lets upgrades preserve the permission; run `uniscope doctor` after upgrading to confirm scheduled collection stayed green.
-- A binary built locally with `cargo` gets a per-build linker identifier. Apple's note says macOS can fail to show the permission alert to a process that exits quickly, so do not wait for a prompt — re-sign after building from source with the command below, then allow it once in that list:
-
-```sh
-codesign --force --sign - --identifier io.github.igrigorik.uniscope "$(command -v uniscope)"
-```
-
-When `collect` fails on macOS with `No route to host`, it prints a hint naming this permission.
-
-## What is on disk
-
-Under the data directory, each site has its own directory holding compressed snapshots, the event log, the prediction ledger, `store.json` (schema and scrub-policy stamp), and the record of collection runs. On Unix a site's directory and everything in it is created readable by its owner only. The store is not encrypted.
-
-Capture scrubbing strips known credential fields (`x_passphrase`, device adoption/mesh keys, VPN private configs, plus `[capture].scrub` patterns) before writing to disk, while keeping RF telemetry and configuration structure intact. Even scrubbed captures contain MAC addresses, SSIDs, hostnames, IPs, and any unfamiliar vendor field not matched by `[capture]`. Never share raw store archives, and review reports before publishing.
-
-Read the store with the commands rather than opening archives by hand; only explicit `uniscope migrate` and `uniscope prune --apply` rewrite or remove existing store artifacts.
+Capture scrubbing strips known credentials (`x_*` secrets, passwords/PSKs/tokens, VPN private keys/configs, plus `[capture].scrub` globs) before data hits disk. Scrubbed stores still contain MACs, SSIDs, hostnames, IPs, and any unfamiliar vendor field not matched by `[capture]` — never share raw store files, and only rewrite or delete them through `migrate` and `prune --apply`.
 
 ### Store upgrades and `migrate`
 
-Keep `uniscope` updated and run `uniscope doctor` after upgrading or editing `[capture].scrub` in `config.toml`:
+Run `uniscope doctor` after upgrading `uniscope` or adding `[capture].scrub` patterns:
 
-- Scheduled `collect` jobs keep recording clean artifacts under the current schema so unattended upgrades never drop RF history.
-- On a breaking schema upgrade, `uniscope doctor` reports `[FAIL]` and read verbs refuse until you run `uniscope migrate`. On a `[capture].scrub` or minor scrub-policy update, projection-based commands (`diff`, `history`, `predict`) hide newly matched fields immediately while `doctor` reports `[WARN]` until `migrate` purges historical bytes from disk.
+- **Unattended collection keeps running:** Scheduled `collect` jobs continue writing clean artifacts in the current schema so upgrades do not cause telemetry blackouts.
+- **Schema cutovers (`[FAIL]` in `doctor`):** Read verbs refuse until `uniscope migrate` upgrades historical files.
+- **Scrub-policy updates (`[WARN]` in `doctor`):** Projection-based commands (`diff`, `history`, `predict`) hide newly matched fields immediately; `uniscope migrate` purges them from historical files on disk.
 
 ```sh
 uniscope migrate --dry-run          # preview rewrites and withheld paths without modifying files
-uniscope migrate                    # upgrade and scrub all sites under --data-dir under site lock
+uniscope migrate                    # stage, verify, and swap rewritten store files under site lock
 ```
 
-`migrate` stages and verifies every rewritten snapshot and `.jsonl.zst` event archive before swapping under the site lock, preserving `ledger.jsonl` predictions and sync cursors. Filesystem snapshots (APFS/ZFS), Time Machine, and external backups retain prior bytes; rotate any credential that may have been captured in older copies.
+`migrate` verifies every rewritten snapshot and `.jsonl.zst` archive before swapping and preserves `ledger.jsonl` and sync cursors. Copy-on-write filesystem snapshots (APFS/ZFS), Time Machine, and external backups retain prior bytes; rotate any credential that may have been captured in older copies.
 
 ### Retention and `prune`
 
-`collect` never deletes old snapshots or events. Once the event cursor advances at least 48 hours into a new UTC month, `collect --events` losslessly compresses the closed prior month's events into `events/archive/YYYY-MM.jsonl.zst` while keeping `Gap` and crash-evidence lines in `events/all.jsonl` (read transparently by `check` and `diff`). To bound local disk usage explicitly, run `uniscope prune`:
+`collect` never deletes data; once the event cursor advances 48 hours into a new UTC month, `collect --events` compresses the prior month into `events/archive/YYYY-MM.jsonl.zst`. Use `uniscope prune` to bound disk usage:
 
 ```sh
 uniscope prune                      # dry-run preview using [retention] defaults (365d)
-uniscope prune --older-than 90d     # preview a custom horizon for snapshots and event archives
-uniscope prune --apply              # delete eligible artifacts under the site lock
+uniscope prune --older-than 90d     # preview a custom age horizon
+uniscope prune --apply              # delete eligible snapshots and closed monthly archives
 uniscope prune --keep-transitions --apply
 ```
 
-`prune` anchors its age cutoffs on the newest readable clocked snapshot rather than the host wall clock (so a clock jump cannot wipe a log), always keeps at least the two newest readable clocked snapshots, verifies candidate archives on disk so corrupt/clockless/temp-file evidence stays untouched, removes only monthly event archives whose entire UTC month precedes the cutoff (leaving active `events/all.jsonl` intact), and protects snapshots inside `ledger.jsonl` prediction windows unless `--allow-ledger-loss` is passed. Set `[retention]` in `config.toml` if you want default horizons other than `365d`.
+- **Log-anchored clock:** Cutoffs are measured against the newest readable clocked snapshot rather than the host wall clock, so a bad system clock cannot wipe history.
+- **Safety floors:** `prune` always keeps at least the two newest readable clocked snapshots, leaves active `events/all.jsonl` and any corrupt/unverified files untouched, and protects snapshots needed by `ledger.jsonl` predictions unless `--allow-ledger-loss` is passed.
 
 ## Exporting to OpenTelemetry and dashboards
 
-`uniscope` has no outbound push path — its network surface is closed to read-only controller fetches. If you want continuous dashboards or OpenTelemetry (OTLP) export into OpenObserve, Grafana, Honeycomb, Datadog, or an existing collector, pair `uniscope` with an off-the-shelf observability agent (just as mutations belong to the Console UI, Terraform, or `unifi-mcp`):
+`uniscope` has no outbound push path. To ship findings, metrics, or events to Prometheus, Grafana, OpenObserve, Honeycomb, or Datadog, pair the local CLI/store with an external collector:
 
-| Goal | Recommended tool | Notes |
+| Goal | Tool | Notes |
 |---|---|---|
-| Continuous UniFi hardware dashboards | [`unpoller`](https://unpoller.com/) | Purpose-built for Prometheus, InfluxDB, Loki, and Grafana dashboards directly from UniFi |
-| Shipping `uniscope` findings, snapshot gauges, collector health, and events to OTLP | [Vector](https://vector.dev/) | Single binary (`exec` + `file` → `opentelemetry` sink); handles `check`/`doctor` exit code `1`, TLS, auth headers, batching, and retries (Measured on Vector `0.63.0`) |
-| Metrics-only snapshot export to OTLP | [Telegraf](https://www.influxdata.com/time-series-platform/telegraf/) | `inputs.exec` + `json_v2` → `outputs.opentelemetry` on `inspect all --json` (Measured on Telegraf `1.40.4`; `inputs.exec` treats exit `1` as an error, so use Vector if you also want `check` or `doctor`) |
-| Event-log forwarding only | OpenTelemetry Collector (`otelcol-contrib`) | `receivers.filelog` over `events/all.jsonl` (or poll `uniscope inspect events --after-ms <MS> --json` for rendered messages and rolled `.jsonl.zst` archives) |
-
-Best-effort starter configs live in the repository under `contrib/otel/vector.yaml` (OTLP/HTTP metrics + logs, verified on Vector `0.63.0`) and `contrib/otel/telegraf.conf` (metrics-only snapshot export, verified on Telegraf `1.40.4`). Credentials are already stripped before storage under `[capture]`; add any extra site-specific redaction in `[capture].scrub` or your collector pipeline before shipping off-host.
+| Continuous UniFi hardware dashboards | [`unpoller`](https://unpoller.com/) | Purpose-built Prometheus/InfluxDB/Loki/Grafana poller for UniFi controllers |
+| `uniscope` findings, gauges, collector health, and events → OTLP | [Vector](https://vector.dev/) | `exec` + `file` → `opentelemetry` sink; handles `check`/`doctor` exit code `1`, batching, and retries (starter config: `contrib/otel/vector.yaml`) |
+| Metrics-only snapshot gauges → OTLP | [Telegraf](https://www.influxdata.com/time-series-platform/telegraf/) | `inputs.exec` + `json_v2` → `outputs.opentelemetry` on `inspect all --json` (`inputs.exec` treats exit `1` as an error, so use Vector for `check`/`doctor`; starter config: `contrib/otel/telegraf.conf`) |
+| Event-log tailing → OTLP | OpenTelemetry Collector (`otelcol-contrib`) | `receivers.filelog` on `events/all.jsonl`, or poll `uniscope inspect events --after-ms <MS> --json` |
 
 ## Compatibility
 
-UniFi only (`10.1+` on UniFi OS; verified on Network `10.5.67` through `11.1.61`). On Network `11.x` where hourly report endpoints return success with no rows, `check` says so and uses rules that sample from snapshots instead.
+Targets UniFi OS consoles running UniFi Network `10.1+` (`--platform classic` supports self-hosted controller paths). On Network `11.x`, where legacy hourly report endpoints return `0` rows, `check` notes their absence and evaluates snapshot-sampled series automatically.

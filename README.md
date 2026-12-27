@@ -14,7 +14,7 @@ Network optimization is hard, and Wi-Fi is harder — not just because of the kn
 Install uniscope (`brew install igrigorik/tap/uniscope`, or the verified
 installer at https://github.com/igrigorik/uniscope#1-install), then run
 `uniscope skills add` and read `uniscope skills show`. Guide me through
-setting a viewer-role UNIFI_API_KEY locally (never paste the key in chat),
+setting a dedicated local UNIFI_API_KEY (never paste the key in chat),
 run `uniscope collect --snapshot --events` and `uniscope check --severity warn`,
 and walk me through what is healthy, what is suspect, our first experiment to
 pre-commit and apply, and scheduling `collect`.
@@ -41,7 +41,7 @@ cargo install --locked uniscope
 
 ### 2. Connect and run a first audit
 
-`collect` is the only regular command that contacts your controller, and a **viewer-role** UniFi API key is enough. Everything else runs offline against the local log.
+`collect` is the only regular command that contacts your controller; it uses a local UniFi API key from an account with Network management access (prefer a dedicated local-only account rather than your primary owner; see [operations](skills/uniscope/references/operations.md#credentials-and-controller-setup) and [Security](SECURITY.md)). Everything else runs offline against the local log.
 
 ```sh
 read -rs UNIFI_API_KEY && export UNIFI_API_KEY

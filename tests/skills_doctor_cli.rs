@@ -1153,6 +1153,81 @@ fn doctor_controller_loopback_success_http_guard_and_missing_key() {
         .expect("controller check");
     assert_eq!(ctrl_skip["status"], "fail");
 
+    // 4. HTTP 401 on api/self/sites -> fail exit 1 with site_auth_hint in
+    //    summary and details.hint, while HTTP 404 (negative control) gets no hint.
+    for (status_line, expect_hint) in [
+        ("HTTP/1.1 401 Unauthorized", true),
+        ("HTTP/1.1 404 Not Found", false),
+    ] {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let status_owned = status_line.to_string();
+        let handle = std::thread::spawn(move || {
+            if let Ok((mut stream, _)) = listener.accept() {
+                let mut buf = [0u8; 4096];
+                let _ = stream.read(&mut buf);
+                let resp =
+                    format!("{status_owned}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+                let _ = stream.write_all(resp.as_bytes());
+                let _ = stream.flush();
+            }
+        });
+        let probe_out = bin()
+            .args([
+                "doctor",
+                "--controller",
+                &format!("http://{addr}"),
+                "--allow-insecure-http",
+                "--data-dir",
+                data_dir.to_str().unwrap(),
+                "--json",
+            ])
+            .env("UNIFI_API_KEY", secret_key)
+            .env("XDG_CONFIG_HOME", dir.join("empty-xdg"))
+            .output()
+            .expect("runs");
+        handle.join().unwrap();
+        assert_eq!(probe_out.status.code(), Some(1));
+        let probe_stdout = String::from_utf8_lossy(&probe_out.stdout);
+        assert!(!probe_stdout.contains(secret_key));
+        let probe_report: Value = serde_json::from_str(&probe_stdout).expect("valid json");
+        let ctrl_probe = probe_report["checks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|c| c["name"] == "controller")
+            .expect("controller check");
+        assert_eq!(ctrl_probe["status"], "fail");
+        if expect_hint {
+            let hint = ctrl_probe["details"]["hint"]
+                .as_str()
+                .expect("expected details.hint on 401");
+            assert!(
+                !hint.starts_with("hint:")
+                    && hint.contains("View Only")
+                    && hint.contains("/integration/v1/sites"),
+                "unexpected hint: {hint}"
+            );
+            let summary = ctrl_probe["summary"].as_str().unwrap_or("");
+            assert!(
+                summary.contains("View Only") && !summary.contains("— hint:"),
+                "unexpected summary: {summary}"
+            );
+        } else {
+            assert!(
+                ctrl_probe["details"].get("hint").is_none(),
+                "404 control must not emit auth hint: {ctrl_probe}"
+            );
+            assert!(
+                !ctrl_probe["summary"]
+                    .as_str()
+                    .unwrap_or("")
+                    .contains("View Only"),
+                "404 control summary must not emit auth hint: {ctrl_probe}"
+            );
+        }
+    }
+
     fs::remove_dir_all(&dir).ok();
 }
 
@@ -1195,6 +1270,10 @@ fn collect_prints_plaintext_http_tls_warning_for_allow_insecure_http() {
     assert!(
         stderr.contains("tls: none (plaintext http"),
         "expected plaintext HTTP TLS warning on stderr, got: {stderr}"
+    );
+    assert!(
+        stderr.contains("hint: HTTP 401/403 on site discovery") && stderr.contains("View Only"),
+        "expected site_auth_hint on 401 stderr, got: {stderr}"
     );
     fs::remove_dir_all(&dir).ok();
 }
