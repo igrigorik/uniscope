@@ -10,7 +10,7 @@ description: >
 license: MIT
 compatibility: Requires the uniscope CLI on PATH and a UniFi Network controller API key (UNIFI_API_KEY or macOS Keychain).
 metadata:
-  version: "1.0.0"
+  version: "1.1.0"
   openclaw:
     emoji: "📡"
     homepage: https://github.com/igrigorik/uniscope

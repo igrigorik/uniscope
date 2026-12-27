@@ -53,6 +53,15 @@ jobs:
             echo "::error::tag ${GITHUB_REF_NAME}, crate ${crate} and skill ${skill} do not agree"
             exit 1
           fi
+          notes="releases/v${crate}.md"
+          if [ ! -s "${notes}" ]; then
+            echo "::error::missing or empty curated release notes at ${notes}"
+            exit 1
+          fi
+          if grep -Eq '^Status:[[:space:]]*DRAFT([[:space:]]|$)' "${notes}"; then
+            echo "::error::${notes} is still marked Status: DRAFT"
+            exit 1
+          fi
           echo "tag=v${crate}" >> "${GITHUB_OUTPUT}"
 
       - name: Run gate
@@ -301,6 +310,9 @@ jobs:
           (cd dist && sha256sum uniscope-*.tar.gz uniscope-*.zip > SHA256SUMS.txt && cat SHA256SUMS.txt)
           cp tools/install.sh dist/install.sh
           cp tools/install.ps1 dist/install.ps1
+          awk 'NR == 1 && /^#[[:space:]]/ { next } !started && /^[[:space:]]*$/ { next } { started = 1; print }' \
+            "releases/${TAG}.md" > dist/RELEASE_NOTES.md
+          test -s dist/RELEASE_NOTES.md || { echo "::error::dist/RELEASE_NOTES.md is empty"; exit 1; }
 
           VERSION="${TAG#v}"
           sha_of() {
@@ -380,13 +392,14 @@ jobs:
       - name: Upload to GitHub Release
         uses: softprops/action-gh-release@b8fc24e13ab96efed5a0dd7ec0e96411a26065e3 # v3.1.0
         with:
+          body_path: dist/RELEASE_NOTES.md
+          generate_release_notes: false
           files: |
             dist/uniscope-*.tar.gz
             dist/uniscope-*.zip
             dist/SHA256SUMS.txt
             dist/install.sh
             dist/install.ps1
-          generate_release_notes: true
 
   update-homebrew:
     name: Update Homebrew tap

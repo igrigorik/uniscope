@@ -75,7 +75,7 @@ Run `doctor` after setting up a schedule, after upgrading, and before trusting a
 
 ```console
 $ uniscope doctor
-uniscope doctor (v1.0.0)
+uniscope doctor (v1.1.0)
   [OK]   config       546313d6a6ce (embedded default)
   [OK]   credentials  available (env, profile=default)
   [OK]   log          site default: 4 snapshot(s), newest 2026-09-01T05-00-00Z (0 snapshot anomaly(s), stored all events: 2026-08-31T20-15-00Z .. 2026-09-01T03-30-00Z, 0 gap(s), last polled: 2026-09-01T05-15-00Z)
