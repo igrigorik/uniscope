@@ -1102,14 +1102,29 @@ fn check_controller(
                 "tls": tls_mode,
             })),
         },
-        Err(e) => DoctorCheck {
-            name: "controller",
-            status: "fail",
-            summary: e.to_string(),
-            details: Some(json!({
+        Err(e) => {
+            let err_str = e.to_string();
+            let hint_body =
+                super::site_auth_hint(&err_str).map(|h| h.strip_prefix("hint: ").unwrap_or(h));
+            let summary = match hint_body {
+                Some(h) => format!("{err_str} — {h}"),
+                None => err_str,
+            };
+            let mut details = json!({
                 "controller": base_url_str,
                 "tls": tls_mode,
-            })),
-        },
+            });
+            if let Some(h) = hint_body
+                && let Some(obj) = details.as_object_mut()
+            {
+                obj.insert("hint".to_string(), Value::String(h.to_string()));
+            }
+            DoctorCheck {
+                name: "controller",
+                status: "fail",
+                summary,
+                details: Some(details),
+            }
+        }
     }
 }

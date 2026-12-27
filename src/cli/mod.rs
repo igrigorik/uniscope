@@ -50,6 +50,28 @@ pub(crate) fn local_network_hint(error: &str, is_macos: bool) -> Option<&'static
     )
 }
 
+/// A hint when `resolve_site` fails with HTTP 401 or HTTP 403.
+///
+/// Three distinct operator traps produce an auth rejection on classic site
+/// discovery (`api/self/sites`):
+/// - an invalid, expired, or revoked key;
+/// - a cloud Site Manager key from `unifi.ui.com` sent to a local console
+///   instead of a console-local Integrations key;
+/// - a local `View Only`-scoped key, which can succeed on the official
+///   Integration API (`/integration/v1/sites`) while returning HTTP 401 on
+///   the classic API `uniscope` reads.
+pub(crate) fn site_auth_hint(error: &str) -> Option<&'static str> {
+    (error.starts_with("site resolution:")
+        && (error.contains("HTTP 401") || error.contains("HTTP 403")))
+    .then_some(
+        "hint: HTTP 401/403 on site discovery means the controller rejected this X-API-KEY \
+         on its classic API. Check that the key is valid, was created locally on this console \
+         (Settings > Control Plane > Integrations, not unifi.ui.com), and belongs to a local \
+         account with Network management access (View Only keys can succeed on \
+         /integration/v1/sites while still returning 401 here).",
+    )
+}
+
 /// The API key this process was given, once it has one. A controller can send
 /// the key back inside ordinary data (a site name or description), and a
 /// message that quotes that data would carry the key into a cron log, the run
@@ -1751,6 +1773,35 @@ mod tests {
             "site resolution: error sending request: Connection refused (os error 61)",
         ] {
             assert_eq!(local_network_hint(other, true), None, "{other}");
+        }
+    }
+
+    #[test]
+    fn site_auth_hint_is_keyed_on_site_resolution_401_and_403_with_controls() {
+        for rejected in [
+            "site resolution: HTTP 401 Unauthorized",
+            "site resolution: HTTP 403 Forbidden",
+        ] {
+            assert!(
+                site_auth_hint(rejected).is_some_and(|h| {
+                    h.starts_with("hint: ")
+                        && h.contains("View Only")
+                        && h.contains("unifi.ui.com")
+                        && h.contains("/integration/v1/sites")
+                }),
+                "{rejected}"
+            );
+        }
+        // Negative controls: non-auth HTTP errors, transport errors, and
+        // non-site-resolution errors must not emit the site auth hint.
+        for control in [
+            "site resolution: HTTP 404 Not Found",
+            "site resolution: HTTP 500 Internal Server Error",
+            "site resolution: error sending request: tcp connect error: No route to host",
+            "site resolution: no site named \"401\"; controller has: default",
+            "stat_device: HTTP 401 Unauthorized",
+        ] {
+            assert_eq!(site_auth_hint(control), None, "{control}");
         }
     }
 

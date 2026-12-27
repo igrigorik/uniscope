@@ -310,6 +310,9 @@ pub(crate) fn run(args: CollectArgs, global: GlobalArgs) -> ExitCode {
             if let Some(hint) = super::local_network_hint(&msg, cfg!(target_os = "macos")) {
                 diag!("{hint}");
             }
+            if let Some(hint) = super::site_auth_hint(&msg) {
+                diag!("{hint}");
+            }
             record_pre_site_failure(&data_dir, requested_site, &mode, msg.clone());
             if args.json
                 && let Err(re) = emit_collect_json(&CollectJsonReport {
