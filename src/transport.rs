@@ -508,21 +508,30 @@ impl ReadOnlySession {
         })
     }
 
-    /// List controller sites — the one pre-resolution fetch (I12). The path
+    /// List controller sites via the primary classic surface (I12). The path
     /// carries no site; the placeholder below exists only to satisfy the
     /// signature and is provably absent from the request
     /// (`registry_contract::self_sites_path_is_siteless`).
     pub fn list_sites(&self) -> FetchResult {
         self.fetch(&Endpoint::SelfSites, &Site::pre_resolution(), None)
     }
+
+    /// List controller sites via the official Integration API fallback (I12),
+    /// used only when `api/self/sites` rejects a key with HTTP 401/403.
+    pub fn list_integration_sites(&self) -> FetchResult {
+        self.fetch(&Endpoint::IntegrationSites, &Site::pre_resolution(), None)
+    }
 }
 
 /// Row counting per envelope shape (Measured):
-/// v1 and v2-paged wrap rows under `"data"`; v2-bare IS the array.
-/// A shape that defies counting yields `None` — recorded, never guessed.
+/// v1, v2-paged, and integration-paged wrap rows under `"data"`; v2-bare IS
+/// the array. A shape that defies counting yields `None` — recorded, never
+/// guessed.
 fn count_rows(envelope: EnvelopeShape, body: &Value) -> Option<u64> {
     let arr = match envelope {
-        EnvelopeShape::V1MetaData | EnvelopeShape::V2Paged => body.get("data")?.as_array()?,
+        EnvelopeShape::V1MetaData | EnvelopeShape::V2Paged | EnvelopeShape::IntegrationPaged => {
+            body.get("data")?.as_array()?
+        }
         EnvelopeShape::V2Bare => body.as_array()?,
     };
     Some(arr.len() as u64)
@@ -709,9 +718,15 @@ mod tests {
         let v1 = json!({"meta": {}, "data": [1, 2, 3]});
         let paged = json!({"data": [1], "totalElements": 41});
         let bare = json!([1, 2]);
+        let integration =
+            json!({"offset": 0, "limit": 200, "count": 1, "totalCount": 1, "data": [1]});
         assert_eq!(count_rows(EnvelopeShape::V1MetaData, &v1), Some(3));
         assert_eq!(count_rows(EnvelopeShape::V2Paged, &paged), Some(1));
         assert_eq!(count_rows(EnvelopeShape::V2Bare, &bare), Some(2));
+        assert_eq!(
+            count_rows(EnvelopeShape::IntegrationPaged, &integration),
+            Some(1)
+        );
     }
 
     /// The registry-misuse arm must return a recorded failure before any

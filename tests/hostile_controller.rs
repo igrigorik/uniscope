@@ -407,3 +407,81 @@ fn a_controller_url_with_credentials_is_refused_without_being_repeated() {
     }
     fs::remove_dir_all(&scratch).ok();
 }
+
+#[test]
+fn hostile_integration_sites_fallback_cannot_escape_or_echo_api_key() {
+    let scratch = unique_scratch("hostile-integration-fallback");
+    let data_dir = scratch.join("data");
+
+    // 1. Path traversal in `internalReference` is refused before any sited request or write.
+    let (base, seen) = fake_controller(|req: &SeenRequest| {
+        if req.path.ends_with("/api/self/sites") {
+            (401, Vec::new())
+        } else if req.path.starts_with("/integration/v1/sites") {
+            ok(json!({
+                "offset": 0,
+                "limit": 200,
+                "count": 1,
+                "totalCount": 1,
+                "data": [{"id": "88f7af54-98f8-306a-a1c7-c9349722b1f6", "internalReference": "../../escape", "name": "Default"}]
+            }))
+        } else {
+            ok(json!({"meta": {"rc": "ok"}, "data": []}))
+        }
+    });
+    let before = tree(&scratch);
+    let result = run(&base, &data_dir, &["collect", "--snapshot"]);
+    assert_eq!(result.code, Some(1));
+    assert!(contains(&result.stderr, "invalid site name"));
+    assert_eq!(tree(&scratch), before);
+    let paths: Vec<String> = seen
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|r| r.path.clone())
+        .collect();
+    assert_eq!(
+        paths,
+        ["/api/self/sites", "/integration/v1/sites?limit=200"]
+    );
+
+    // 2. API key reflected as `internalReference` is refused in BOTH `collect` and
+    //    `doctor --controller` before `stat/sysinfo` or any sited URL is ever requested.
+    let (base, seen) = fake_controller(|req: &SeenRequest| {
+        if req.path.ends_with("/api/self/sites") {
+            (401, Vec::new())
+        } else if req.path.starts_with("/integration/v1/sites") {
+            ok(json!({
+                "offset": 0,
+                "limit": 200,
+                "count": 1,
+                "totalCount": 1,
+                "data": [{"id": "88f7af54-98f8-306a-a1c7-c9349722b1f6", "internalReference": KEY, "name": "Only Site"}]
+            }))
+        } else {
+            ok(json!({"meta": {"rc": "ok"}, "data": []}))
+        }
+    });
+    for args in [
+        vec!["collect", "--snapshot"],
+        vec!["doctor"],
+        vec!["doctor", "--json"],
+    ] {
+        let out = run(&base, &data_dir, &args);
+        assert_eq!(out.code, Some(1), "{args:?}");
+        assert!(
+            !contains(&out.stdout, KEY),
+            "key leaked on stdout for {args:?}"
+        );
+        assert!(
+            !contains(&out.stderr, KEY),
+            "key leaked on stderr for {args:?}"
+        );
+    }
+    assert!(
+        !seen.lock().unwrap().iter().any(|r| r.path.contains(KEY)),
+        "API key reflected in integration/v1/sites reached a sited request path"
+    );
+
+    fs::remove_dir_all(&scratch).ok();
+}

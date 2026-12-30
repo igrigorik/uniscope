@@ -11,9 +11,13 @@ uniscope doctor --controller
 ```
 
 - **Where the key is read:** `UNIFI_API_KEY`, or on macOS the Keychain entry `unifly` with account `<profile>/api-key` (default profile `default`). Keys are never stored in `config.toml`.
-- **Where to create it:** Locally on the console under *Settings → Control Plane → Integrations*. Cloud Site Manager keys from `unifi.ui.com` target `api.ui.com` and are rejected by local consoles.
-- **Required role:** Use a local account with **Network management** access — ideally a dedicated local-only account with no Protect, Access, or OS admin rights — and protect the key according to that account's privileges. `View Only` accounts cannot open the Integrations UI to mint keys, and `View Only`-scoped keys can be rejected with `HTTP 401` on the classic API even when official Integration endpoints accept them.
-- **Why not the official Integration API?** Ubiquiti's official Integration API omits most of the telemetry `uniscope` measures — client signal/noise/PHY rates/retries, per-radio channel utilization, neighbor scans, WAN latency/loss, optimizer settings, and the system/admin event logs — so `collect` reads the controller's classic and v2 read surfaces instead.
+- **Recommended least-privilege key (`View Only` local account):** Both `View Only` and Network-admin local keys work seamlessly — `uniscope` runs the same capture scrubbing on both, while a `View Only` key also has UniFi strip Wi-Fi passphrases, SSH passwords, device adoption/mesh keys, and `super_*` settings server-side before bytes leave the console (Measured on Network `11.1.65`). Because UniFi blocks both `View` and `Network: Full` accounts without `Management & People` access from opening the *Integrations* page, mint a local `View Only` key in four steps:
+  1. Create a dedicated **Local Account Only** user temporarily set to **`Admin Privileges: Full`**.
+  2. Sign in as that user (for example, in a private browser window) and create a key under *Integrations → Create New API Key* (cloud keys from `unifi.ui.com` target `api.ui.com` and are rejected by local consoles).
+  3. Sign back in as Owner and immediately switch that account to **`Custom` → `Management & People: None`, `Network: View`**.
+  4. Verify with `uniscope doctor --controller`.
+  *(If you rotate an existing store from an admin key to `View Only`, expect a one-time `diff` dropping three controller-internal device fields — `x_aes_gcm`, `x_has_ssh_hostkey`, `x_ssh_hostkey_fingerprint` — plus a one-time `get_setting` source-row note as `super_*` rows drop; snapshots stabilize immediately after.)*
+- **Why classic/v2 reads instead of the official Integration API?** Ubiquiti's official Integration API omits most of the telemetry `uniscope` measures — client signal/noise/PHY rates/retries, per-radio channel utilization, neighbor scans, WAN latency/loss, optimizer settings, and the system/admin event logs. `uniscope` uses official Integration site discovery only as an automatic fallback when classic site discovery rejects a key (`HTTP 401`/`403`), then reads the controller's site-scoped classic and v2 read surfaces.
 - **TLS and controller defaults:** `https://` and certificate verification are required unless `--allow-insecure-http` or `--tls-insecure` is passed. Because most consoles ship a self-signed certificate, either trust the console's certificate in your OS trust store or opt in to `--tls-insecure` (knowing an active network attacker could intercept the key). Controller URL, platform (`unifi-os` default; `classic` for self-hosted controllers), timeout, profile, TLS mode, and default site can be saved under `[controller]` in `config.toml`; `[controller].tls_insecure = true` applies only when using `[controller].url`.
 
 ## `collect`: recording state and events
@@ -88,7 +92,7 @@ uniscope doctor (v1.1.0)
 | `credentials` | Whether an API key is resolvable and from which source (the key itself is never printed) |
 | `log` | Snapshot count, newest timestamp, store anomalies, schema/scrub migration status, and event-stream span (pass `--site` on multi-site stores) |
 | `collector` | Whether recent `collect` runs succeeded per mode (`snapshot`, `events`), or when failures started and why |
-| `controller` | Live reachability and site-discovery check — runs **only** when `--controller` or `UNIFI_CONTROLLER` is passed |
+| `controller` | Live reachability, site-discovery, and (on fallback) classic-read check — runs **only** when `--controller` or `UNIFI_CONTROLLER` is passed |
 
 `doctor` exits `0` when no check is `[FAIL]` and `1` otherwise. Bare `uniscope doctor` is strictly offline even when `[controller].url` is configured.
 

@@ -482,7 +482,9 @@ impl Controller {
         match self.answer(endpoint, body) {
             Ok(answer) => {
                 let rows = match endpoint.envelope() {
-                    EnvelopeShape::V1MetaData | EnvelopeShape::V2Paged => {
+                    EnvelopeShape::V1MetaData
+                    | EnvelopeShape::V2Paged
+                    | EnvelopeShape::IntegrationPaged => {
                         answer.get("data").and_then(Value::as_array)
                     }
                     EnvelopeShape::V2Bare => answer.as_array(),

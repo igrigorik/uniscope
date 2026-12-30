@@ -893,3 +893,230 @@ fn project_setting_body_fails_closed_on_meta_keys_while_preserving_string_rc() {
             .contains("RAW-META-SECRET")
     );
 }
+
+#[test]
+fn parse_integration_sites_maps_internal_reference_and_refuses_truncation() {
+    use uniscope::collect::parse_integration_sites;
+
+    // `internalReference` is the classic site slug; `name` is the human label;
+    // `id` is the Integration UUID and must never be used as the site slug.
+    let body = json!({
+        "offset": 0,
+        "limit": 200,
+        "count": 2,
+        "totalCount": 2,
+        "data": [
+            {"id": "88f7af54-98f8-306a-a1c7-c9349722b1f6", "internalReference": "default", "name": "Home Network"},
+            {"id": "11111111-2222-3333-4444-555555555555", "internalReference": "cabin", "name": "Cabin"}
+        ]
+    });
+    let entries = parse_integration_sites(&body).unwrap();
+    assert_eq!(entries.len(), 2);
+    assert_eq!(entries[0].internal_name, "default");
+    assert_eq!(entries[0].description.as_deref(), Some("Home Network"));
+    assert_eq!(entries[1].internal_name, "cabin");
+    assert_eq!(entries[1].description.as_deref(), Some("Cabin"));
+    assert_eq!(
+        choose_site(&entries, Some("Home Network")).unwrap(),
+        Site::resolved("default").unwrap()
+    );
+
+    // Missing `internalReference` must fail loudly (never fall back to `name` or `id`).
+    let missing_ref = json!({
+        "offset": 0,
+        "limit": 200,
+        "count": 1,
+        "totalCount": 1,
+        "data": [{"id": "88f7af54-98f8-306a-a1c7-c9349722b1f6", "name": "Default"}]
+    });
+    let err = parse_integration_sites(&missing_ref).unwrap_err();
+    assert!(err.contains("internalReference"), "{err}");
+
+    // Truncated page (`data.len() < totalCount`) must fail closed (I12 / Rule 3a).
+    let truncated = json!({
+        "offset": 0,
+        "limit": 200,
+        "count": 1,
+        "totalCount": 2,
+        "data": [{"id": "88f7af54-98f8-306a-a1c7-c9349722b1f6", "internalReference": "default", "name": "Default"}]
+    });
+    let err = parse_integration_sites(&truncated).unwrap_err();
+    assert!(err.contains("1 of 2") && err.contains("truncated"), "{err}");
+
+    // Non-zero offset must fail closed too.
+    let shifted = json!({
+        "offset": 1,
+        "limit": 200,
+        "count": 1,
+        "totalCount": 1,
+        "data": [{"id": "88f7af54-98f8-306a-a1c7-c9349722b1f6", "internalReference": "default", "name": "Default"}]
+    });
+    let err = parse_integration_sites(&shifted).unwrap_err();
+    assert!(
+        err.contains("offset 1") && err.contains("truncated"),
+        "{err}"
+    );
+
+    // Invalid totalCount type fails closed rather than silently bypassing truncation check.
+    let bad_total = json!({
+        "offset": 0,
+        "totalCount": "many",
+        "data": [{"internalReference": "default", "name": "Default"}]
+    });
+    assert!(parse_integration_sites(&bad_total).is_err());
+}
+
+#[test]
+fn resolve_site_falls_back_to_integration_sites_only_on_401_or_403() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use uniscope::collect::resolve_site;
+
+    struct FallbackFetcher {
+        primary_err: String,
+        fallback: Result<Value, String>,
+        fallback_calls: AtomicUsize,
+    }
+
+    impl Fetcher for FallbackFetcher {
+        fn fetch(&self, endpoint: &Endpoint, site: &Site, _body: Option<&Value>) -> FetchResult {
+            assert_eq!(endpoint, &Endpoint::IntegrationSites);
+            self.fallback_calls.fetch_add(1, Ordering::SeqCst);
+            match &self.fallback {
+                Ok(body) => MockFetcher::ok(endpoint, site, body.clone()),
+                Err(e) => MockFetcher::fail(endpoint, site, e),
+            }
+        }
+
+        fn list_sites(&self) -> FetchResult {
+            MockFetcher::fail(
+                &Endpoint::SelfSites,
+                &Site::pre_resolution(),
+                &self.primary_err,
+            )
+        }
+    }
+
+    let integ_ok = json!({
+        "offset": 0,
+        "limit": 200,
+        "count": 1,
+        "totalCount": 1,
+        "data": [{"id": "88f7af54-98f8-306a-a1c7-c9349722b1f6", "internalReference": "default", "name": "Default"}]
+    });
+
+    // 1. Positive controls: HTTP 401 and HTTP 403 on api/self/sites fall back to integration/v1/sites.
+    for primary_err in ["HTTP 401 Unauthorized", "HTTP 403 Forbidden"] {
+        let f = FallbackFetcher {
+            primary_err: primary_err.to_string(),
+            fallback: Ok(integ_ok.clone()),
+            fallback_calls: AtomicUsize::new(0),
+        };
+        let (site, ok) = resolve_site(&f, None).expect("fallback must resolve site");
+        assert_eq!(site.as_str(), "default");
+        assert_eq!(ok.endpoint, "integration_sites");
+        assert_eq!(f.fallback_calls.load(Ordering::SeqCst), 1);
+    }
+
+    // 2. Double failure preserves the primary HTTP 401/403 status alongside the fallback error.
+    let double_fail = FallbackFetcher {
+        primary_err: "HTTP 401 Unauthorized".to_string(),
+        fallback: Err("HTTP 404 Not Found".to_string()),
+        fallback_calls: AtomicUsize::new(0),
+    };
+    let err = resolve_site(&double_fail, None).unwrap_err().to_string();
+    assert!(
+        err.contains("HTTP 401 Unauthorized") && err.contains("HTTP 404 Not Found"),
+        "{err}"
+    );
+    assert_eq!(double_fail.fallback_calls.load(Ordering::SeqCst), 1);
+
+    // 3. Negative controls (Rule 2a): non-auth errors (404, 500, transport) must NOT trigger fallback.
+    for non_auth in [
+        "HTTP 404 Not Found",
+        "HTTP 500 Internal Server Error",
+        "I/O error: No route to host (os error 65)",
+    ] {
+        let f = FallbackFetcher {
+            primary_err: non_auth.to_string(),
+            fallback: Ok(integ_ok.clone()),
+            fallback_calls: AtomicUsize::new(0),
+        };
+        let err = resolve_site(&f, None).unwrap_err().to_string();
+        assert!(err.contains(non_auth), "{err}");
+        assert_eq!(
+            f.fallback_calls.load(Ordering::SeqCst),
+            0,
+            "non-auth error {non_auth:?} must not trigger integration/v1/sites fallback"
+        );
+    }
+}
+
+#[test]
+fn snapshot_collected_via_integration_sites_fallback_records_zero_failures_and_passes_coverage() {
+    struct FallbackSnapshotFetcher {
+        inner: MockFetcher,
+    }
+
+    impl Fetcher for FallbackSnapshotFetcher {
+        fn fetch(&self, endpoint: &Endpoint, site: &Site, body: Option<&Value>) -> FetchResult {
+            if endpoint == &Endpoint::IntegrationSites {
+                MockFetcher::ok(
+                    endpoint,
+                    site,
+                    json!({
+                        "offset": 0,
+                        "limit": 200,
+                        "count": 1,
+                        "totalCount": 1,
+                        "data": [{"id": "88f7af54-98f8-306a-a1c7-c9349722b1f6", "internalReference": "default", "name": "Home"}]
+                    }),
+                )
+            } else {
+                self.inner.fetch(endpoint, site, body)
+            }
+        }
+
+        fn list_sites(&self) -> FetchResult {
+            MockFetcher::fail(
+                &Endpoint::SelfSites,
+                &Site::pre_resolution(),
+                "HTTP 401 Unauthorized",
+            )
+        }
+    }
+
+    let dir = scratch("fallback-snapshot");
+    let fetcher = FallbackSnapshotFetcher {
+        inner: all_ok_fetcher(),
+    };
+    let report = collect_snapshot(
+        &fetcher,
+        "https://192.0.2.1",
+        None,
+        &dir,
+        &Ruleset::embedded().unwrap(),
+    )
+    .expect("snapshot via integration/v1/sites fallback must succeed");
+
+    assert_eq!(report.site, "default");
+    assert!(
+        report.failed_endpoints.is_empty(),
+        "fallback resolution must not record chronic self_sites failures: {:?}",
+        report.failed_endpoints
+    );
+    assert_eq!(report.ok_endpoints, 11);
+    assert_eq!(report.total_endpoints, 11);
+
+    let store = SnapshotStore::open(&dir, "default").unwrap();
+    let listing = store.list().unwrap();
+    assert_eq!(listing.snapshots.len(), 1);
+    assert!(listing.anomalies.is_empty());
+    let snap = store.load(&listing.snapshots[0]).unwrap();
+    assert!(snap.responses.contains_key("integration_sites"));
+    assert!(!snap.responses.contains_key("self_sites"));
+    assert!(
+        uniscope::check::collector_coverage(&snap).is_none(),
+        "snapshot collected via integration_sites must pass collector_coverage"
+    );
+    std::fs::remove_dir_all(&dir).ok();
+}

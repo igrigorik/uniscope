@@ -31,6 +31,12 @@ pub trait Fetcher {
     fn fetch(&self, endpoint: &Endpoint, site: &Site, body: Option<&Value>) -> FetchResult;
 
     fn list_sites(&self) -> FetchResult;
+
+    /// Fallback site discovery via `integration/v1/sites?limit=200`, invoked
+    /// only when `api/self/sites` rejects a key with HTTP 401/403.
+    fn list_integration_sites(&self) -> FetchResult {
+        self.fetch(&Endpoint::IntegrationSites, &Site::pre_resolution(), None)
+    }
 }
 
 impl Fetcher for ReadOnlySession {
@@ -40,6 +46,10 @@ impl Fetcher for ReadOnlySession {
 
     fn list_sites(&self) -> FetchResult {
         ReadOnlySession::list_sites(self)
+    }
+
+    fn list_integration_sites(&self) -> FetchResult {
+        ReadOnlySession::list_integration_sites(self)
     }
 }
 
@@ -106,6 +116,66 @@ pub fn parse_sites(body: &Value) -> Result<Vec<SiteEntry>, String> {
         });
     }
     Ok(entries)
+}
+
+/// Parse the `integration/v1/sites` response body into site entries.
+///
+/// Field mapping is inverted relative to `api/self/sites` (Measured on Network
+/// 11.1.65; Sourced from UniFi Network OpenAPI v9.1..v11.1.61):
+/// `internalReference` carries the classic site key (e.g. `"default"`), while
+/// `name` is the human display label (`"Default"`) and `id` is the Integration
+/// API UUID (never usable in classic/v2 paths).
+///
+/// Fail-closed on truncation (Rule 3a / I12): if the controller reports more
+/// sites than arrived in this single verbatim page (`offset > 0` or
+/// `data.len() < totalCount`), refuse rather than silently dropping sites or
+/// hiding a display-name collision.
+pub fn parse_integration_sites(body: &Value) -> Result<Vec<SiteEntry>, String> {
+    let rows = body
+        .get("data")
+        .and_then(Value::as_array)
+        .ok_or_else(|| "integration/v1/sites response has no data array".to_string())?;
+    let offset = match body.get("offset") {
+        None => 0,
+        Some(v) => v
+            .as_u64()
+            .ok_or_else(|| "integration/v1/sites response has invalid `offset`".to_string())?,
+    };
+    if offset > 0 {
+        return Err(format!(
+            "integration/v1/sites started at non-zero offset {offset}; refusing truncated site list"
+        ));
+    }
+    if let Some(total_val) = body.get("totalCount") {
+        let total = total_val
+            .as_u64()
+            .ok_or_else(|| "integration/v1/sites response has invalid `totalCount`".to_string())?;
+        if (rows.len() as u64) < total {
+            return Err(format!(
+                "integration/v1/sites returned {} of {total} sites; refusing truncated site list",
+                rows.len()
+            ));
+        }
+    }
+    let mut entries = Vec::with_capacity(rows.len());
+    for (i, row) in rows.iter().enumerate() {
+        let internal_name = row
+            .get("internalReference")
+            .and_then(Value::as_str)
+            .ok_or_else(|| {
+                format!("integration/v1/sites row {i} has no usable `internalReference` field")
+            })?
+            .to_string();
+        entries.push(SiteEntry {
+            internal_name,
+            description: row.get("name").and_then(Value::as_str).map(String::from),
+        });
+    }
+    Ok(entries)
+}
+
+fn is_auth_rejection(error: &str) -> bool {
+    error.contains("HTTP 401") || error.contains("HTTP 403")
 }
 
 /// Choose the site (I12): match the operator's request against internal name
@@ -387,20 +457,38 @@ pub fn collect_snapshot<F: Fetcher + Sync>(
     )
 }
 
-/// Resolve the target site once via `api/self/sites` (I12). Returns both the
-/// resolved [`Site`] and the raw [`FetchOk`] so snapshot collection can record
-/// the `self_sites` exchange without issuing a second request.
+/// Resolve the target site once via `api/self/sites` (I12), falling back to
+/// `integration/v1/sites?limit=200` only when classic site discovery returns
+/// HTTP 401/403 (reported with local `View Only` keys on Network 11.1.61;
+/// Measured `?limit=200` on Network 11.1.65).
+/// Returns both the resolved [`Site`] and the winning [`FetchOk`] so snapshot
+/// collection records the exchange that resolved the site without issuing a
+/// second request.
 pub fn resolve_site<F: Fetcher>(
     fetcher: &F,
     requested_site: Option<&str>,
 ) -> Result<(Site, Box<FetchOk>), CollectError> {
-    let sites_result = fetcher.list_sites();
-    match sites_result {
+    match fetcher.list_sites() {
         Ok(ok) => {
             let entries = parse_sites(&ok.body).map_err(CollectError::SiteResolution)?;
             let site =
                 choose_site(&entries, requested_site).map_err(CollectError::SiteResolution)?;
             Ok((site, ok))
+        }
+        Err(primary_fail) if is_auth_rejection(&primary_fail.error) => {
+            match fetcher.list_integration_sites() {
+                Ok(ok) => {
+                    let entries =
+                        parse_integration_sites(&ok.body).map_err(CollectError::SiteResolution)?;
+                    let site = choose_site(&entries, requested_site)
+                        .map_err(CollectError::SiteResolution)?;
+                    Ok((site, ok))
+                }
+                Err(fallback_fail) => Err(CollectError::SiteResolution(format!(
+                    "{} (integration/v1/sites fallback: {})",
+                    primary_fail.error, fallback_fail.error
+                ))),
+            }
         }
         Err(fail) => Err(CollectError::SiteResolution(fail.error)),
     }
