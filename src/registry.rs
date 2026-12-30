@@ -23,6 +23,7 @@
 //! | `system-log/device-alert` | Measured — live probe | Measured |
 //! | `system-log/client-connection` | Measured — live probe (with query params) + `roams.json` | Measured (bare array) |
 //! | `self/sites` | Measured — live collect 2026-08-29, rows=1 | Measured |
+//! | `integration/v1/sites` | Measured — live probe 2026-12-29 (`?limit=200`), rows=1 | Measured (paged `{offset,limit,count,totalCount,data}`) |
 //! | `get/setting` | Measured — read live (`radio_ai` row) | Reasoned — v1 family shape |
 
 use crate::types::{Mac, Site};
@@ -49,15 +50,17 @@ impl Method {
 /// Response envelope, per surface: v1 session paths wrap rows as
 /// `{"meta":…,"data":[…]}`; v2 system-log POST categories return an object
 /// with a `"data"` array plus pagination fields; the v2 client-connection GET
-/// returns a bare JSON array. Per-entry evidence grades live in the module
-/// header table above — most are Measured (live probe, fixture corpus), not all.
-/// Recorded per fetch because responses are stored verbatim, so every shape
-/// is inherited.
+/// returns a bare JSON array; Integration API list endpoints return an
+/// `offset`/`limit`/`count`/`totalCount`/`data` page object. Per-entry evidence
+/// grades live in the module header table above — most are Measured (live
+/// probe, fixture corpus), not all. Recorded per fetch because responses are
+/// stored verbatim, so every shape is inherited.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum EnvelopeShape {
     V1MetaData,
     V2Paged,
     V2Bare,
+    IntegrationPaged,
 }
 
 impl EnvelopeShape {
@@ -67,6 +70,7 @@ impl EnvelopeShape {
             EnvelopeShape::V1MetaData => "v1_meta_data",
             EnvelopeShape::V2Paged => "v2_paged",
             EnvelopeShape::V2Bare => "v2_bare",
+            EnvelopeShape::IntegrationPaged => "integration_paged",
         }
     }
 }
@@ -74,8 +78,12 @@ impl EnvelopeShape {
 /// One reachable endpoint. The variant set IS the authorization model.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Endpoint {
-    /// The I12 site-resolution source; the one path with no site in it.
+    /// Primary I12 site-resolution source; siteless.
     SelfSites,
+    /// Fallback I12 site-resolution source when `api/self/sites` rejects a
+    /// local `View Only` API key with HTTP 401/403 (Reported on Network 11.1.61;
+    /// Measured `?limit=200` on Network 11.1.65). Siteless.
+    IntegrationSites,
     StatDevice,
     StatSta,
     StatHealth,
@@ -124,6 +132,7 @@ impl Endpoint {
     pub fn method(&self) -> Method {
         match self {
             Endpoint::SelfSites
+            | Endpoint::IntegrationSites
             | Endpoint::StatDevice
             | Endpoint::StatSta
             | Endpoint::StatHealth
@@ -146,6 +155,7 @@ impl Endpoint {
     pub fn path(&self, site: &Site) -> String {
         match self {
             Endpoint::SelfSites => "api/self/sites".to_string(),
+            Endpoint::IntegrationSites => "integration/v1/sites?limit=200".to_string(),
             Endpoint::StatDevice => format!("api/s/{site}/stat/device"),
             Endpoint::StatSta => format!("api/s/{site}/stat/sta"),
             Endpoint::StatHealth => format!("api/s/{site}/stat/health"),
@@ -186,6 +196,7 @@ impl Endpoint {
             | Endpoint::SystemLogAdminActivity
             | Endpoint::SystemLogDeviceAlert => EnvelopeShape::V2Paged,
             Endpoint::SystemLogClientConnection { .. } => EnvelopeShape::V2Bare,
+            Endpoint::IntegrationSites => EnvelopeShape::IntegrationPaged,
         }
     }
 
@@ -194,6 +205,7 @@ impl Endpoint {
     pub fn name(&self) -> &'static str {
         match self {
             Endpoint::SelfSites => "self_sites",
+            Endpoint::IntegrationSites => "integration_sites",
             Endpoint::StatDevice => "stat_device",
             Endpoint::StatSta => "stat_sta",
             Endpoint::StatHealth => "stat_health",
@@ -215,6 +227,7 @@ impl Endpoint {
     pub fn all_names() -> &'static [&'static str] {
         &[
             "self_sites",
+            "integration_sites",
             "stat_device",
             "stat_sta",
             "stat_health",
@@ -243,9 +256,10 @@ impl Endpoint {
     /// compile until it decides whether ambient state capture includes it,
     /// and the plan-binding test then forces `snapshot_plan` coverage.
     ///
-    /// `self_sites` is false: it is fetched once for resolution (I12) and
-    /// recorded, not part of the sited plan. `system-log/*` are false: events
-    /// belong to `collect --events` and its cursor discipline.
+    /// `self_sites` and `integration_sites` are false: site resolution runs
+    /// once per invocation (I12) and the winning exchange is recorded, not part
+    /// of the sited plan. `system-log/*` are false: events belong to
+    /// `collect --events` and its cursor discipline.
     pub fn in_snapshot_plan(&self) -> bool {
         match self {
             Endpoint::StatDevice
@@ -259,6 +273,7 @@ impl Endpoint {
             | Endpoint::ReportHourlyAp
             | Endpoint::ReportHourlyUser => true,
             Endpoint::SelfSites
+            | Endpoint::IntegrationSites
             | Endpoint::SystemLogAll
             | Endpoint::SystemLogAdminActivity
             | Endpoint::SystemLogDeviceAlert
@@ -284,6 +299,7 @@ impl Endpoint {
             | Endpoint::ReportHourlyAp
             | Endpoint::ReportHourlyUser => true,
             Endpoint::SelfSites
+            | Endpoint::IntegrationSites
             | Endpoint::StatRogueAp
             | Endpoint::RestWlanConf
             | Endpoint::RestNetworkConf
@@ -335,6 +351,7 @@ impl Endpoint {
         match self {
             Endpoint::RestWlanConf | Endpoint::RestNetworkConf | Endpoint::GetSetting => true,
             Endpoint::SelfSites
+            | Endpoint::IntegrationSites
             | Endpoint::StatDevice
             | Endpoint::StatSta
             | Endpoint::StatHealth

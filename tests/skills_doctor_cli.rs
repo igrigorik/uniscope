@@ -1153,24 +1153,30 @@ fn doctor_controller_loopback_success_http_guard_and_missing_key() {
         .expect("controller check");
     assert_eq!(ctrl_skip["status"], "fail");
 
-    // 4. HTTP 401 on api/self/sites -> fail exit 1 with site_auth_hint in
-    //    summary and details.hint, while HTTP 404 (negative control) gets no hint.
-    for (status_line, expect_hint) in [
-        ("HTTP/1.1 401 Unauthorized", true),
-        ("HTTP/1.1 404 Not Found", false),
+    // 4. HTTP 401 on both api/self/sites and integration/v1/sites -> fail exit 1
+    //    with site_auth_hint in summary and details.hint, while HTTP 404 on
+    //    api/self/sites (negative control) makes 1 request only and gets no hint.
+    for (status_line, expect_hint, expected_requests) in [
+        ("HTTP/1.1 401 Unauthorized", true, 2usize),
+        ("HTTP/1.1 404 Not Found", false, 1usize),
     ] {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
         let status_owned = status_line.to_string();
         let handle = std::thread::spawn(move || {
-            if let Ok((mut stream, _)) = listener.accept() {
-                let mut buf = [0u8; 4096];
-                let _ = stream.read(&mut buf);
-                let resp =
-                    format!("{status_owned}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
-                let _ = stream.write_all(resp.as_bytes());
-                let _ = stream.flush();
+            let mut count = 0usize;
+            for _ in 0..expected_requests {
+                if let Ok((mut stream, _)) = listener.accept() {
+                    count += 1;
+                    let mut buf = [0u8; 4096];
+                    let _ = stream.read(&mut buf);
+                    let resp =
+                        format!("{status_owned}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+                    let _ = stream.write_all(resp.as_bytes());
+                    let _ = stream.flush();
+                }
             }
+            count
         });
         let probe_out = bin()
             .args([
@@ -1186,7 +1192,7 @@ fn doctor_controller_loopback_success_http_guard_and_missing_key() {
             .env("XDG_CONFIG_HOME", dir.join("empty-xdg"))
             .output()
             .expect("runs");
-        handle.join().unwrap();
+        assert_eq!(handle.join().unwrap(), expected_requests);
         assert_eq!(probe_out.status.code(), Some(1));
         let probe_stdout = String::from_utf8_lossy(&probe_out.stdout);
         assert!(!probe_stdout.contains(secret_key));
@@ -1204,13 +1210,13 @@ fn doctor_controller_loopback_success_http_guard_and_missing_key() {
                 .expect("expected details.hint on 401");
             assert!(
                 !hint.starts_with("hint:")
-                    && hint.contains("View Only")
+                    && hint.contains("View or Full")
                     && hint.contains("/integration/v1/sites"),
                 "unexpected hint: {hint}"
             );
             let summary = ctrl_probe["summary"].as_str().unwrap_or("");
             assert!(
-                summary.contains("View Only") && !summary.contains("— hint:"),
+                summary.contains("View or Full") && !summary.contains("— hint:"),
                 "unexpected summary: {summary}"
             );
         } else {
@@ -1222,8 +1228,146 @@ fn doctor_controller_loopback_success_http_guard_and_missing_key() {
                 !ctrl_probe["summary"]
                     .as_str()
                     .unwrap_or("")
-                    .contains("View Only"),
+                    .contains("View or Full"),
                 "404 control summary must not emit auth hint: {ctrl_probe}"
+            );
+        }
+    }
+
+    // 5. Fallback site discovery (`api/self/sites` 401 -> `integration/v1/sites` 200):
+    //    `doctor --controller` must run a lightweight site-scoped classic probe
+    //    (`stat/sysinfo`) before reporting `[OK]`, and must `[FAIL]` if classic
+    //    reads are rejected (HTTP 401 or 200 with `meta.rc == "error"`).
+    let integ_sites_body = br#"{"offset":0,"limit":200,"count":1,"totalCount":1,"data":[{"id":"88f7af54-98f8-306a-a1c7-c9349722b1f6","internalReference":"default","name":"Default"}]}"#.to_vec();
+    let sysinfo_ok_body = br#"{"meta":{"rc":"ok"},"data":[{"version":"11.1.65"}]}"#.to_vec();
+    let sysinfo_err_body =
+        br#"{"meta":{"rc":"error","msg":"api.err.NoPermission"},"data":[]}"#.to_vec();
+
+    // 5a. Fallback succeeds and classic `stat/sysinfo` returns 200 + ok -> [OK].
+    {
+        let integ = integ_sites_body.clone();
+        let sysinfo = sysinfo_ok_body.clone();
+        let (base, seen) = common::fake_controller(move |req| {
+            if req.path.ends_with("/api/self/sites") {
+                (401, Vec::new())
+            } else if req.path.ends_with("/integration/v1/sites?limit=200") {
+                (200, integ.clone())
+            } else if req.path.ends_with("/api/s/default/stat/sysinfo") {
+                (200, sysinfo.clone())
+            } else {
+                (404, Vec::new())
+            }
+        });
+        let out = bin()
+            .args([
+                "doctor",
+                "--controller",
+                &base,
+                "--allow-insecure-http",
+                "--data-dir",
+                data_dir.to_str().unwrap(),
+                "--json",
+            ])
+            .env("UNIFI_API_KEY", secret_key)
+            .env("XDG_CONFIG_HOME", dir.join("empty-xdg"))
+            .output()
+            .expect("runs");
+        assert_eq!(out.status.code(), Some(0));
+        let report: Value = serde_json::from_slice(&out.stdout).expect("valid json");
+        let ctrl = report["checks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|c| c["name"] == "controller")
+            .expect("controller check");
+        assert_eq!(ctrl["status"], "ok", "{ctrl}");
+        assert_eq!(ctrl["details"]["site"], "default");
+        assert_eq!(ctrl["details"]["site_discovery"], "integration_sites");
+        assert!(
+            ctrl["summary"]
+                .as_str()
+                .unwrap_or("")
+                .contains("discovery=integration/v1"),
+            "{ctrl}"
+        );
+        let paths: Vec<String> = seen
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|r| r.path.clone())
+            .collect();
+        assert_eq!(
+            paths,
+            [
+                "/proxy/network/api/self/sites",
+                "/proxy/network/integration/v1/sites?limit=200",
+                "/proxy/network/api/s/default/stat/sysinfo",
+            ]
+        );
+    }
+
+    // 5b. Fallback succeeds, but site-scoped classic `stat/sysinfo` fails (401,
+    //     200 with meta.rc="error", or 200 missing a countable `data` array) ->
+    //     [FAIL], emitting the auth hint only for auth/permission rejections.
+    let sysinfo_nodata_body = br#"{"meta":{"rc":"ok"}}"#.to_vec();
+    for (sysinfo_status, sysinfo_body, expect_auth_hint) in [
+        (401u16, Vec::new(), true),
+        (200u16, sysinfo_err_body, true),
+        (200u16, sysinfo_nodata_body, false),
+    ] {
+        let integ = integ_sites_body.clone();
+        let body_clone = sysinfo_body.clone();
+        let (base, _) = common::fake_controller(move |req| {
+            if req.path.ends_with("/api/self/sites") {
+                (401, Vec::new())
+            } else if req.path.ends_with("/integration/v1/sites?limit=200") {
+                (200, integ.clone())
+            } else if req.path.ends_with("/api/s/default/stat/sysinfo") {
+                (sysinfo_status, body_clone.clone())
+            } else {
+                (404, Vec::new())
+            }
+        });
+        let out = bin()
+            .args([
+                "doctor",
+                "--controller",
+                &base,
+                "--allow-insecure-http",
+                "--data-dir",
+                data_dir.to_str().unwrap(),
+                "--json",
+            ])
+            .env("UNIFI_API_KEY", secret_key)
+            .env("XDG_CONFIG_HOME", dir.join("empty-xdg"))
+            .output()
+            .expect("runs");
+        assert_eq!(out.status.code(), Some(1));
+        let report: Value = serde_json::from_slice(&out.stdout).expect("valid json");
+        let ctrl = report["checks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|c| c["name"] == "controller")
+            .expect("controller check");
+        assert_eq!(ctrl["status"], "fail", "{ctrl}");
+        assert_eq!(ctrl["details"]["site_discovery"], "integration_sites");
+        if expect_auth_hint {
+            let hint = ctrl["details"]["hint"]
+                .as_str()
+                .expect("expected hint when classic probe is rejected");
+            assert!(hint.contains("stat/sysinfo"), "{hint}");
+        } else {
+            assert!(
+                ctrl["details"].get("hint").is_none(),
+                "non-auth malformed sysinfo must not emit auth hint: {ctrl}"
+            );
+            assert!(
+                ctrl["summary"]
+                    .as_str()
+                    .unwrap_or("")
+                    .contains("no countable data array"),
+                "{ctrl}"
             );
         }
     }
@@ -1238,15 +1382,17 @@ fn collect_prints_plaintext_http_tls_warning_for_allow_insecure_http() {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = listener.local_addr().unwrap();
     let handle = std::thread::spawn(move || {
-        // Answer self/sites with 401 so collect exits quickly after printing the
-        // TLS diagnostic line.
-        if let Ok((mut stream, _)) = listener.accept() {
-            let mut buf = [0u8; 4096];
-            let _ = stream.read(&mut buf);
-            let resp =
-                "HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
-            let _ = stream.write_all(resp.as_bytes());
-            let _ = stream.flush();
+        // Answer both self/sites and the integration/v1/sites fallback with 401
+        // so collect exits quickly after printing the TLS diagnostic line.
+        for _ in 0..2 {
+            if let Ok((mut stream, _)) = listener.accept() {
+                let mut buf = [0u8; 4096];
+                let _ = stream.read(&mut buf);
+                let resp =
+                    "HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                let _ = stream.write_all(resp.as_bytes());
+                let _ = stream.flush();
+            }
         }
     });
 
@@ -1272,7 +1418,7 @@ fn collect_prints_plaintext_http_tls_warning_for_allow_insecure_http() {
         "expected plaintext HTTP TLS warning on stderr, got: {stderr}"
     );
     assert!(
-        stderr.contains("hint: HTTP 401/403 on site discovery") && stderr.contains("View Only"),
+        stderr.contains("hint: HTTP 401/403 on site discovery") && stderr.contains("View or Full"),
         "expected site_auth_hint on 401 stderr, got: {stderr}"
     );
     fs::remove_dir_all(&dir).ok();
@@ -1711,13 +1857,15 @@ fn controller_config_drives_collect_doctor_probe_and_multi_site_defaults() {
     let live_listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let live_addr = live_listener.local_addr().unwrap();
     let live_handle = std::thread::spawn(move || {
-        if let Ok((mut stream, _)) = live_listener.accept() {
-            let mut buf = [0u8; 4096];
-            let _ = stream.read(&mut buf);
-            let resp =
-                "HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
-            let _ = stream.write_all(resp.as_bytes());
-            let _ = stream.flush();
+        for _ in 0..2 {
+            if let Ok((mut stream, _)) = live_listener.accept() {
+                let mut buf = [0u8; 4096];
+                let _ = stream.read(&mut buf);
+                let resp =
+                    "HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                let _ = stream.write_all(resp.as_bytes());
+                let _ = stream.flush();
+            }
         }
     });
     let live_override = bin()

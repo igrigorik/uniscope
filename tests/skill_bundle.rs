@@ -119,7 +119,7 @@ fn the_binary_bundles_exactly_the_files_of_the_skill_directory() {
 fn mechanics_in(text: &str) -> Vec<(usize, &'static str)> {
     let mut found = Vec::new();
     for (index, line) in text.lines().enumerate() {
-        for path in ["api/s/", "v2/api/", "api/self/"] {
+        for path in ["api/s/", "v2/api/", "api/self/", "integration/v1/"] {
             if line.contains(path) {
                 found.push((index + 1, "a controller endpoint path"));
             }
@@ -156,6 +156,7 @@ fn the_mechanics_check_can_fail() {
     );
     assert_eq!(mechanics_in("ok\nGET api/s/default/stat/device").len(), 1);
     assert_eq!(mechanics_in("POST v2/api/site/x/system-log/all").len(), 1);
+    assert_eq!(mechanics_in("GET integration/v1/sites").len(), 1);
     assert_eq!(
         mechanics_in("uniscope check --json | jq .findings").len(),
         1

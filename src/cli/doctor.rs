@@ -1092,16 +1092,87 @@ fn check_controller(
     };
 
     match resolve_site(&session, requested_site) {
-        Ok((site, _sites_ok)) => DoctorCheck {
-            name: "controller",
-            status: "ok",
-            summary: format!("reachable; site={} · tls={tls_mode}", site.as_str()),
-            details: Some(json!({
+        Ok((site, sites_ok)) => {
+            if super::without_api_key(site.as_str()) != site.as_str() {
+                return DoctorCheck {
+                    name: "controller",
+                    status: "fail",
+                    summary: "site resolution: the controller reported a site whose name contains \
+                              this API key; refusing to use it in a request path"
+                        .to_string(),
+                    details: Some(json!({
+                        "controller": base_url_str,
+                        "tls": tls_mode,
+                    })),
+                };
+            }
+
+            let used_fallback =
+                sites_ok.endpoint == uniscope::registry::Endpoint::IntegrationSites.name();
+            if used_fallback {
+                // Site discovery only succeeded via `/integration/v1/sites`
+                // after `api/self/sites` returned 401/403. Verify one
+                // lightweight site-scoped classic read (`stat/sysinfo`) before
+                // reporting `[OK]` so an Integration-API-only key cannot pass
+                // `doctor` and then fail every telemetry surface in `collect`.
+                if let Err(probe_err) = probe_classic_site_access(&session, &site) {
+                    let hint_body = super::classic_probe_auth_hint(&probe_err)
+                        .map(|h| h.strip_prefix("hint: ").unwrap_or(h));
+                    let prefix = format!(
+                        "site={} discovered via integration/v1/sites, but site-scoped classic probe ({}) failed: {probe_err}",
+                        site.as_str(),
+                        uniscope::registry::Endpoint::StatSysinfo.name()
+                    );
+                    let summary = match hint_body {
+                        Some(h) => format!("{prefix} — {h}"),
+                        None => prefix,
+                    };
+                    let mut details = json!({
+                        "controller": base_url_str,
+                        "site": site.as_str(),
+                        "site_discovery": sites_ok.endpoint,
+                        "tls": tls_mode,
+                    });
+                    if let Some(h) = hint_body
+                        && let Some(obj) = details.as_object_mut()
+                    {
+                        obj.insert("hint".to_string(), Value::String(h.to_string()));
+                    }
+                    return DoctorCheck {
+                        name: "controller",
+                        status: "fail",
+                        summary,
+                        details: Some(details),
+                    };
+                }
+            }
+
+            let summary = if used_fallback {
+                format!(
+                    "reachable; site={} · discovery=integration/v1 · tls={tls_mode}",
+                    site.as_str()
+                )
+            } else {
+                format!("reachable; site={} · tls={tls_mode}", site.as_str())
+            };
+            let mut details = json!({
                 "controller": base_url_str,
                 "site": site.as_str(),
                 "tls": tls_mode,
-            })),
-        },
+            });
+            if used_fallback && let Some(obj) = details.as_object_mut() {
+                obj.insert(
+                    "site_discovery".to_string(),
+                    Value::String(sites_ok.endpoint.to_string()),
+                );
+            }
+            DoctorCheck {
+                name: "controller",
+                status: "ok",
+                summary,
+                details: Some(details),
+            }
+        }
         Err(e) => {
             let err_str = e.to_string();
             let hint_body =
@@ -1127,4 +1198,31 @@ fn check_controller(
             }
         }
     }
+}
+
+/// Lightweight site-scoped classic probe used by `doctor --controller` when
+/// site discovery had to fall back to `integration/v1/sites`.
+///
+/// Inspects only HTTP status, `meta.rc`, and countable `data` array presence —
+/// never `meta.msg` or raw body text — so an error body cannot reflect secrets.
+fn probe_classic_site_access(
+    session: &ReadOnlySession,
+    site: &uniscope::types::Site,
+) -> Result<(), String> {
+    let ok = session
+        .fetch(&uniscope::registry::Endpoint::StatSysinfo, site, None)
+        .map_err(|fail| fail.error)?;
+    if ok
+        .body
+        .get("meta")
+        .and_then(|m| m.get("rc"))
+        .and_then(Value::as_str)
+        == Some("error")
+    {
+        return Err("classic API returned meta.rc = \"error\"".to_string());
+    }
+    if ok.rows.is_none() {
+        return Err("classic API response had no countable data array".to_string());
+    }
+    Ok(())
 }

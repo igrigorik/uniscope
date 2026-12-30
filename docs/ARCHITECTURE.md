@@ -30,7 +30,7 @@ How `uniscope` is put together, and the rules its code is held to. Code comments
 
 Data flows up; trust flows down. The raw log is the most trusted layer and judgment the least.
 
-- **Network:** `collect` reads the controller. `doctor` (only when `--controller` or `UNIFI_CONTROLLER` is set) makes one read (the site list) to check reachability. Nothing else opens a connection, and no command sends a request that changes controller state.
+- **Network:** `collect` reads the controller. `doctor` (only when `--controller` or `UNIFI_CONTROLLER` is set) checks site discovery — plus one lightweight `stat/sysinfo` probe when site discovery fell back to `integration/v1/sites` — to verify reachability and classic read access. Nothing else opens a connection, and no command sends a request that changes controller state.
 - **Local writes:** `collect` appends scrubbed snapshots (`SCHEMA = 6`), events, `collector_runs.jsonl`, and closed monthly event archives (`events/archive/YYYY-MM.jsonl.zst`); `predict` appends to the ledger (`--dry-run` writes nothing); `migrate` reprojects existing snapshots and event streams in a verified staged copy to the current schema and `[capture]` scrub policy (`--dry-run` writes nothing); `prune --apply` removes local snapshots and closed event archives past the retention horizon and refreshes `snapshots/index.json`; `config init` writes a starter `config.toml`; `skills add` installs the bundled skill. `check`, `diff`, `history`, `inspect`, `series`, `grade`, offline `doctor`, `config path|defaults`, `skills list|show`, `migrate --dry-run`, and bare `prune` (dry run) are read-only functions of the log, config, and embedded bundle.
 - **Scheduling is not in the diagram because it is not ours.** `collect` is one-shot. Cron, launchd, systemd or a person can run it; a missed run widens the bracket around a change, and a change that was made and reverted between two runs is not seen at all.
 
@@ -69,7 +69,8 @@ The API key comes from `UNIFI_API_KEY` or, on macOS, a Keychain entry. It is nev
 ## The network surface
 
 ```
-GET   api/self/sites                                    site resolution — the one path without a site
+GET   api/self/sites                                    primary site resolution (siteless)
+GET   integration/v1/sites?limit=200                    fallback site resolution on HTTP 401/403 (siteless)
 GET   api/s/{site}/stat/device · stat/sta · stat/health · stat/rogueap
 GET   api/s/{site}/rest/wlanconf · rest/networkconf
 GET   api/s/{site}/get/setting                          stored only as a declared projection (I21)
@@ -83,7 +84,7 @@ GET   v2/api/site/{site}/system-log/client-connection/{mac}
 
 On UniFi OS consoles every path sits behind `/proxy/network`; `--platform classic` uses the paths as written.
 
-These fifteen endpoints are the `Endpoint` enum in `src/registry.rs`, and `transport` can send nothing else. The five POSTs carry a read query in their body: a time range for the two hourly reports, a page request for the three system-log feeds. `tests/read_only_guard.rs` scans `src/` to keep it that way; it is a source scan, not a proof, and says what it cannot see.
+These sixteen endpoints are the `Endpoint` enum in `src/registry.rs`, and `transport` can send nothing else. The five POSTs carry a read query in their body: a time range for the two hourly reports, a page request for the three system-log feeds. `tests/read_only_guard.rs` scans `src/` to keep it that way; it is a source scan, not a proof, and says what it cannot see.
 
 The `{site}` segment comes from the controller's own site list and is validated to a single safe path segment before it reaches a URL or the filesystem.
 

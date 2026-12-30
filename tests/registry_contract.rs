@@ -28,6 +28,12 @@ fn registry_matches_the_architecture_doc() {
             EnvelopeShape::V1MetaData,
         ),
         (
+            Endpoint::IntegrationSites,
+            Method::Get,
+            "integration/v1/sites?limit=200".into(),
+            EnvelopeShape::IntegrationPaged,
+        ),
+        (
             Endpoint::StatDevice,
             Method::Get,
             format!("api/s/{CANARY_SITE}/stat/device"),
@@ -125,7 +131,7 @@ fn registry_matches_the_architecture_doc() {
     // same change, or this assertion goes stale and starts lying.
     assert_eq!(
         expected.len(),
-        15,
+        16,
         "registry size drifted from the contract table"
     );
 }
@@ -169,22 +175,28 @@ fn every_sited_path_carries_the_resolved_site() {
 
 #[test]
 fn self_sites_path_is_siteless() {
-    // The one pre-resolution endpoint: the placeholder Site must be inert.
+    // The pre-resolution endpoints: the placeholder Site must be inert.
     // This is the proof `Site::pre_resolution` cites in its contract.
-    let path = Endpoint::SelfSites.path(&Site::pre_resolution());
-    assert_eq!(path, "api/self/sites");
-    assert!(!path.contains("pre-resolution"));
+    let self_path = Endpoint::SelfSites.path(&Site::pre_resolution());
+    assert_eq!(self_path, "api/self/sites");
+    assert!(!self_path.contains("pre-resolution"));
+
+    let integration_path = Endpoint::IntegrationSites.path(&Site::pre_resolution());
+    assert_eq!(integration_path, "integration/v1/sites?limit=200");
+    assert!(!integration_path.contains("pre-resolution"));
 }
 
 #[test]
 fn envelope_shape_is_consistent_with_api_generation() {
     // Structural self-check: v1 paths (api/...) are enveloped; v2 paths carry
     // either the paged object (POST categories) or a bare array (GET
-    // client-connection). Measured against a live controller.
+    // client-connection); integration/v1 paths carry the offset/limit/totalCount
+    // paged object. Measured against a live controller.
     let site = canary();
     let mac = Mac::parse("aa:bb:cc:dd:ee:ff").unwrap();
     let all = [
         Endpoint::SelfSites,
+        Endpoint::IntegrationSites,
         Endpoint::StatDevice,
         Endpoint::StatSta,
         Endpoint::StatHealth,
@@ -201,17 +213,26 @@ fn envelope_shape_is_consistent_with_api_generation() {
         Endpoint::SystemLogClientConnection { mac },
     ];
     for endpoint in &all {
-        let is_v2 = endpoint.path(&site).starts_with("v2/");
+        let path = endpoint.path(&site);
+        let is_v2 = path.starts_with("v2/");
+        let is_integration = path.starts_with("integration/v1/");
         match endpoint.envelope() {
             EnvelopeShape::V1MetaData => {
                 assert!(
-                    !is_v2,
-                    "{} claims v1 envelope on a v2 path",
+                    !is_v2 && !is_integration,
+                    "{} claims v1 envelope on a non-v1 path ({path})",
                     endpoint.name()
                 )
             }
             EnvelopeShape::V2Paged | EnvelopeShape::V2Bare => {
                 assert!(is_v2, "{} claims v2 envelope on a v1 path", endpoint.name())
+            }
+            EnvelopeShape::IntegrationPaged => {
+                assert!(
+                    is_integration,
+                    "{} claims integration envelope on a non-integration path ({path})",
+                    endpoint.name()
+                )
             }
         }
     }
@@ -224,6 +245,7 @@ fn endpoint_names_are_unique_and_stable() {
     let mac = Mac::parse("aa:bb:cc:dd:ee:ff").unwrap();
     let expected = [
         (Endpoint::SelfSites.name(), "self_sites"),
+        (Endpoint::IntegrationSites.name(), "integration_sites"),
         (Endpoint::StatDevice.name(), "stat_device"),
         (Endpoint::StatSta.name(), "stat_sta"),
         (Endpoint::StatHealth.name(), "stat_health"),
@@ -250,7 +272,7 @@ fn endpoint_names_are_unique_and_stable() {
     ];
     assert_eq!(
         expected.len(),
-        15,
+        16,
         "endpoint name list drifted from registry size"
     );
     for (actual, stable) in expected {
@@ -290,6 +312,7 @@ fn check_history_surface_predicate_matches_endpoint_declaration() {
     // Negative controls (Rule 2a): predicate-only & event endpoints stay out.
     for ep in [
         Endpoint::SelfSites,
+        Endpoint::IntegrationSites,
         Endpoint::StatRogueAp,
         Endpoint::RestWlanConf,
         Endpoint::RestNetworkConf,

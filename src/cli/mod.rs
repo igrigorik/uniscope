@@ -50,25 +50,37 @@ pub(crate) fn local_network_hint(error: &str, is_macos: bool) -> Option<&'static
     )
 }
 
-/// A hint when `resolve_site` fails with HTTP 401 or HTTP 403.
+/// A hint when `resolve_site` fails with HTTP 401 or HTTP 403 (even after
+/// attempting the `/integration/v1/sites` fallback).
 ///
-/// Three distinct operator traps produce an auth rejection on classic site
-/// discovery (`api/self/sites`):
+/// Common operator traps:
 /// - an invalid, expired, or revoked key;
 /// - a cloud Site Manager key from `unifi.ui.com` sent to a local console
 ///   instead of a console-local Integrations key;
-/// - a local `View Only`-scoped key, which can succeed on the official
-///   Integration API (`/integration/v1/sites`) while returning HTTP 401 on
-///   the classic API `uniscope` reads.
+/// - an account with `Network: None` (no Network permissions on this console).
 pub(crate) fn site_auth_hint(error: &str) -> Option<&'static str> {
     (error.starts_with("site resolution:")
         && (error.contains("HTTP 401") || error.contains("HTTP 403")))
     .then_some(
         "hint: HTTP 401/403 on site discovery means the controller rejected this X-API-KEY \
-         on its classic API. Check that the key is valid, was created locally on this console \
-         (Settings > Control Plane > Integrations, not unifi.ui.com), and belongs to a local \
-         account with Network management access (View Only keys can succeed on \
-         /integration/v1/sites while still returning 401 here).",
+         (tried both classic and /integration/v1/sites discovery). Check that the key is valid, \
+         was created locally on this console (Integrations, not unifi.ui.com), and belongs to \
+         a local account with Network access (View or Full).",
+    )
+}
+
+/// A hint when `doctor --controller` resolved a site via the
+/// `/integration/v1/sites` fallback, but the follow-up site-scoped classic
+/// probe (`stat/sysinfo`) was rejected.
+pub(crate) fn classic_probe_auth_hint(error: &str) -> Option<&'static str> {
+    (error.contains("HTTP 401")
+        || error.contains("HTTP 403")
+        || error.contains("meta.rc = \"error\""))
+    .then_some(
+        "hint: site discovery succeeded via /integration/v1/sites, but this X-API-KEY was \
+         rejected on site-scoped classic reads (`stat/sysinfo`). `uniscope` reads RF and event \
+         telemetry from the controller's classic/v2 surfaces; check that this local account has \
+         Network access (View or Full).",
     )
 }
 
@@ -1781,13 +1793,14 @@ mod tests {
         for rejected in [
             "site resolution: HTTP 401 Unauthorized",
             "site resolution: HTTP 403 Forbidden",
+            "site resolution: HTTP 401 Unauthorized (integration/v1/sites fallback: HTTP 404 Not Found)",
         ] {
             assert!(
                 site_auth_hint(rejected).is_some_and(|h| {
                     h.starts_with("hint: ")
-                        && h.contains("View Only")
                         && h.contains("unifi.ui.com")
                         && h.contains("/integration/v1/sites")
+                        && h.contains("View or Full")
                 }),
                 "{rejected}"
             );
@@ -1802,6 +1815,22 @@ mod tests {
             "stat_device: HTTP 401 Unauthorized",
         ] {
             assert_eq!(site_auth_hint(control), None, "{control}");
+        }
+
+        // Classic site-scoped probe hint triggers on auth or meta.rc=error, not 404/500.
+        for rejected in [
+            "HTTP 401 Unauthorized",
+            "HTTP 403 Forbidden",
+            "classic API returned meta.rc = \"error\"",
+        ] {
+            assert!(
+                classic_probe_auth_hint(rejected)
+                    .is_some_and(|h| { h.starts_with("hint: ") && h.contains("stat/sysinfo") }),
+                "{rejected}"
+            );
+        }
+        for control in ["HTTP 404 Not Found", "HTTP 500 Internal Server Error"] {
+            assert_eq!(classic_probe_auth_hint(control), None, "{control}");
         }
     }
 
